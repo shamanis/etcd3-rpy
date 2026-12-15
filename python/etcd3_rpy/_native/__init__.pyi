@@ -2,9 +2,227 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import typing
 __all__ = [
+    "AsyncClient",
+    "AsyncKv",
+    "AsyncWatch",
+    "AsyncWatchStream",
+    "Client",
+    "Event",
+    "KeyValue",
+    "Kv",
+    "PutResponse",
+    "ResponseHeader",
+    "configure",
     "version",
 ]
+
+@typing.final
+class AsyncClient:
+    r"""
+    The async client.
+    """
+    @property
+    def kv(self) -> AsyncKv:
+        r"""
+        Key-value operations.
+        """
+    @property
+    def watch(self) -> AsyncWatch:
+        r"""
+        Watch operations.
+        """
+    @classmethod
+    def connect(cls, endpoints: typing.Sequence[builtins.str]) -> typing.Awaitable[AsyncClient]:
+        r"""
+        Open a connection to one or more etcd endpoints.
+        
+        The connection is lazy: `connect` validates the addresses, and the
+        first operation talks to etcd. When etcd is unreachable at that
+        moment the operation fails; the same client keeps working once etcd
+        is back.
+        """
+    def close(self) -> typing.Awaitable[None]:
+        r"""
+        Close the client. Later operations fail; calls already in flight
+        finish on their own clones of the connection.
+        """
+    def __aiter__(self) -> AsyncClient: ...
+    def __aenter__(self) -> typing.Awaitable[AsyncClient]: ...
+    def __aexit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> typing.Awaitable[None]:
+        r"""
+        Leaving the context closes the client.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class AsyncKv:
+    r"""
+    Key-value operations of the async client.
+    """
+    def put(self, key: builtins.bytes, value: builtins.bytes) -> typing.Awaitable[PutResponse]:
+        r"""
+        Store a key-value pair.
+        """
+    def get(self, key: builtins.bytes) -> typing.Awaitable[typing.Optional[KeyValue]]:
+        r"""
+        Read one key; `None` when it does not exist.
+        """
+
+@typing.final
+class AsyncWatch:
+    r"""
+    Watch operations of the async client.
+    """
+    def watch(self, key: builtins.bytes) -> typing.Awaitable[AsyncWatchStream]:
+        r"""
+        Start a watch on one key; resolves to a stream of events.
+        """
+
+@typing.final
+class AsyncWatchStream:
+    r"""
+    The Python-facing watch stream of the async client.
+    """
+    def aclose(self) -> typing.Awaitable[None]:
+        r"""
+        Stop the reader; later `__anext__` raises `StopAsyncIteration`.
+        """
+    def __aiter__(self) -> AsyncWatchStream: ...
+    def __anext__(self) -> typing.Awaitable[Event]: ...
+    def __aenter__(self) -> typing.Awaitable[AsyncWatchStream]: ...
+    def __aexit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> typing.Awaitable[None]: ...
+
+@typing.final
+class Client:
+    r"""
+    The synchronous client: the same methods as [`AsyncClient`], without
+    `await`. It opens its own connection on the dedicated sync runtime.
+    """
+    @property
+    def kv(self) -> Kv:
+        r"""
+        Key-value operations.
+        """
+    @classmethod
+    def connect(cls, endpoints: typing.Sequence[builtins.str]) -> Client:
+        r"""
+        Open a connection to one or more etcd endpoints.
+        
+        The connection is lazy: `connect` validates the addresses, and the
+        first operation talks to etcd. When etcd is unreachable at that
+        moment the operation fails; the same client keeps working once etcd
+        is back.
+        """
+    def close(self) -> None:
+        r"""
+        Close the client. Later operations fail; calls already in flight
+        finish on their own clones of the connection.
+        """
+    def __enter__(self) -> Client: ...
+    def __exit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> None:
+        r"""
+        Leaving the context closes the client.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Event:
+    r"""
+    One watch event.
+    """
+    @property
+    def type(self) -> typing.Literal['PUT', 'DELETE']:
+        r"""
+        The kind of the event: `"PUT"` or `"DELETE"`.
+        """
+    @property
+    def kv(self) -> typing.Optional[KeyValue]:
+        r"""
+        The key-value pair of the event; the deleted key for a delete.
+        """
+    @property
+    def prev_kv(self) -> typing.Optional[KeyValue]:
+        r"""
+        The pair before the event, when the watch requested it.
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class KeyValue:
+    r"""
+    One key-value pair as stored by etcd.
+    """
+    @property
+    def key(self) -> builtins.bytes: ...
+    @property
+    def value(self) -> builtins.bytes: ...
+    @property
+    def create_revision(self) -> builtins.int: ...
+    @property
+    def mod_revision(self) -> builtins.int: ...
+    @property
+    def version(self) -> builtins.int: ...
+    @property
+    def lease(self) -> builtins.int: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Kv:
+    r"""
+    Key-value operations of the sync client.
+    """
+    def put(self, key: builtins.bytes, value: builtins.bytes) -> PutResponse:
+        r"""
+        Store a key-value pair.
+        """
+    def get(self, key: builtins.bytes) -> typing.Optional[KeyValue]:
+        r"""
+        Read one key; `None` when it does not exist.
+        """
+
+@typing.final
+class PutResponse:
+    r"""
+    The response to a put.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ResponseHeader:
+    r"""
+    The response header etcd attaches to responses.
+    """
+    @property
+    def cluster_id(self) -> builtins.int: ...
+    @property
+    def member_id(self) -> builtins.int: ...
+    @property
+    def revision(self) -> builtins.int: ...
+    @property
+    def raft_term(self) -> builtins.int: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+def configure(worker_threads: typing.Optional[builtins.int] = None, max_blocking_threads: typing.Optional[builtins.int] = None) -> None:
+    r"""
+    Configure the async runtime before the first operation.
+    
+    Repeated calls merge into the collected settings: only the arguments
+    given are replaced. After the first async operation the runtime already
+    exists and the settings cannot apply, so the call fails with an
+    [`exceptions::runtime_error`] - the same contract
+    `torch.set_num_interop_threads` has. Only synchronous operations do not
+    count: the sync runtime is not configurable.
+    """
 
 def version() -> builtins.str:
     r"""

@@ -6,6 +6,12 @@
 
 #![deny(unsafe_code)]
 
+pub mod client;
+pub mod error;
+pub mod model;
+pub mod process;
+pub mod stream;
+
 /// The core version, as reported by the Python package.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

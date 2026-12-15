@@ -34,7 +34,7 @@ python-source = "python"
 module-name = "etcd3_rpy._native"
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit", "tests/integration"]
+testpaths = ["tests/unit", "tests/integration", "tests/lifecycle"]
 markers = [
     "integration: starts etcd in a test container (deselect with '-m \"not integration\"')",
 ]
@@ -42,4 +42,4 @@ markers = [
 [tool.mypy]
 strict = true
 mypy_path = ["python"]
-files = ["python/etcd3_rpy"]
+files = ["python/etcd3_rpy", "tests/typing/usage.py"]

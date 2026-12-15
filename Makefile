@@ -26,6 +26,7 @@ TEST_CMD = set -e; cargo test --workspace; \
 	  uv venv --clear --python $$py .venv-$$py; \
 	  uv pip install -q --python .venv-$$py pytest target/wheels/*.whl; \
 	  .venv-$$py/bin/pytest -q -m "not integration" tests/unit; \
+	  .venv-$$py/bin/pytest -q -m "not integration" tests/lifecycle; \
 	  .venv-$$py/bin/pytest -q --doctest-modules --pyargs etcd3_rpy; \
 	done
 
@@ -35,7 +36,8 @@ TEST_INTEGRATION_CMD = set -e; \
 	  echo "=== Python $$py (integration) ==="; \
 	  uv venv --clear --python $$py .venv-$$py; \
 	  uv pip install -q --python .venv-$$py pytest testcontainers target/wheels/*.whl; \
-	  .venv-$$py/bin/pytest -q -m integration tests/integration; \
+	  .venv-$$py/bin/pytest -q -m integration tests/lifecycle tests/integration tests/docs; \
+	  .venv-$$py/bin/python tests/typing/usage.py; \
 	done
 
 SEMVER_CMD = set -e; \

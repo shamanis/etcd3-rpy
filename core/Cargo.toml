@@ -10,9 +10,30 @@ repository.workspace = true
 # Explicit, to keep the pure-Rust contract visible.
 crate-type = ["rlib"]
 
+[dependencies]
+# Pinned exact: 0.x minors break the API, and the bridge behaviour is verified
+# on this version only. Bump deliberately, with the full etcd 3.5 test run.
+#
+# `pub-response-field` exposes the crate's protobuf structs so the model
+# conversion can be unit-tested against constructed values (the wrappers
+# themselves have no public constructors); nothing of it is re-exported.
+etcd-client = { version = "=0.21.1", features = ["pub-response-field"] }
+# Only for classifying gRPC status codes in errors; version follows etcd-client.
+tonic = "0.14"
+# The event stream's reader, buffer permits and wake-up channel run on the
+# library runtime; core never builds a runtime itself, only spawns onto the
+# ambient one.
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+thiserror = "2"
+
 [dev-dependencies]
 criterion.workspace = true
+# Only for tests: building an `InvalidUri` value to cover its mapping.
+http = "1"
+# rt-multi-thread/macros drive #[tokio::test]; core's own tokio dependency
+# carries the features the stream needs.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [[bench]]
-name = "skeleton"
+name = "conversions"
 harness = false
