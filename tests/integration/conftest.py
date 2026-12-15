@@ -37,8 +37,10 @@ _ETCD_COMMAND = (
 def start_etcd() -> tuple[Any, str]:
     """Start a private etcd container; return `(container, client_url)`.
 
-    The caller owns the container and stops it (a `with container:` block
-    is the usual way).
+    The caller owns the container and must stop it explicitly with
+    `container.stop(force=True)` — `start()` has already been called here,
+    so `with container:` would start a second container and orphan this
+    one (that leak used to leave an etcd per pytest run on the host).
     """
     container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(ETCD_CLIENT_PORT)
@@ -61,8 +63,10 @@ def container_url(container: Any) -> str:
 def etcd_url() -> Iterator[str]:
     """Start an etcd container and yield the client URL on the host."""
     container, url = start_etcd()
-    with container:
+    try:
         yield url
+    finally:
+        container.stop(force=True)
 
 
 @pytest.fixture
