@@ -1,0 +1,35 @@
+// Dev container for etcd3-rpy: the same image and mounts as `docker compose`
+// (see compose.yaml), so VS Code, `make` targets and agents share one
+// environment.
+{
+  "name": "etcd3-rpy",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspaces",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces,type=bind",
+  "mounts": [
+    "source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
+    "source=etcd3-rpy-cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=etcd3-rpy-cargo-git,target=/usr/local/cargo/git,type=volume",
+    "source=etcd3-rpy-uv-cache,target=/root/.cache/uv,type=volume"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "tamasfe.even-better-toml"
+      ],
+      "settings": {
+        "rust-analyzer.linkedProjects": ["Cargo.toml"],
+        "python.defaultInterpreterPath": "/workspaces/.venv/bin/python",
+        "python.terminal.activateEnvironment": false,
+        "editor.formatOnSave": true
+      }
+    }
+  },
+  "postCreateCommand": "uv sync"
+}
