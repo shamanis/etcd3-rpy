@@ -4,6 +4,13 @@ The process must terminate within the runner timeout with exit code 0 and
 an empty stderr; the reader task and the runtime are alive at exit.
 """
 
+import os
+
+if os.environ.get("PROTOTYPE_EVENT_LOOP") == "uvloop":
+    import uvloop
+
+    uvloop.install()  # noqa: F401 - switches the default event loop policy
+
 import asyncio
 import os
 

@@ -35,6 +35,32 @@ pub async fn watch(client: &mut Client, key: Vec<u8>) -> Result<WatchStream> {
     client.watch(key, Some(WatchOptions::new())).await
 }
 
+/// Start a watch on everything under `prefix`.
+pub async fn watch_prefix(client: &mut Client, prefix: Vec<u8>) -> Result<WatchStream> {
+    client
+        .watch(prefix, Some(WatchOptions::new().with_prefix()))
+        .await
+}
+
+/// Store `count` numbered keys under `prefix`, in transactions of 128 puts
+/// (the etcd default limit on operations per transaction). One RPC per
+/// 128 events keeps the client-to-server frame rate low enough for the
+/// server's HTTP/2 flow control.
+pub async fn put_batch(client: &mut Client, prefix: Vec<u8>, count: usize) -> Result<()> {
+    for chunk_start in (0..count).step_by(128) {
+        let chunk_end = (chunk_start + 128).min(count);
+        let ops: Vec<etcd_client::TxnOp> = (chunk_start..chunk_end)
+            .map(|i| {
+                let mut key = prefix.clone();
+                key.extend_from_slice(format!("/{i}").as_bytes());
+                etcd_client::TxnOp::put(key, format!("{i}").into_bytes(), None)
+            })
+            .collect();
+        client.txn(etcd_client::Txn::new().and_then(ops)).await?;
+    }
+    Ok(())
+}
+
 /// True when the error means etcd is unreachable: a transport failure, or
 /// an `UNAVAILABLE` gRPC status. Tonic reports a refused TCP connection as
 /// a gRPC status, not as an IO error, so both shapes must map to the same

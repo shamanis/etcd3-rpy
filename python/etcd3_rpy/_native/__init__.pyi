@@ -15,6 +15,8 @@ __all__ = [
     "par_range",
     "par_slow",
     "par_watch",
+    "par_watch_prefix",
+    "proto_put_batch",
     "sync_connect",
     "sync_put",
     "sync_range",
@@ -92,6 +94,16 @@ def par_slow(delay_ms: builtins.int, flag: DropFlag) -> typing.Any:
 def par_watch(client: ProtoClient, key: typing.Sequence[builtins.int], scheme: builtins.str) -> typing.Any:
     r"""
     Start a watch; resolves to a [`WatchStream`].
+    """
+
+def par_watch_prefix(client: ProtoClient, prefix: typing.Sequence[builtins.int], scheme: builtins.str) -> typing.Any:
+    r"""
+    Start a watch on everything under `prefix`; resolves to a [`WatchStream`].
+    """
+
+def proto_put_batch(client: ProtoClient, prefix: typing.Sequence[builtins.int], count: builtins.int) -> typing.Any:
+    r"""
+    Store `count` numbered keys under `prefix` in transactions of 128 puts.
     """
 
 def sync_connect(endpoints: typing.Sequence[builtins.str]) -> ProtoClient:

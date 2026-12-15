@@ -61,8 +61,12 @@ def test_m5_footprint() -> None:
     wheels = glob.glob("target/wheels/*.whl")
     assert wheels, "no wheel in target/wheels - run make build first"
     size_mb = os.path.getsize(wheels[0]) / 1e6
+
+    async def first_call() -> None:
+        await n.par_noop(1)
+
     before = _thread_count()
-    asyncio.run(n.par_noop(1))
+    asyncio.run(first_call())
     after_async = _thread_count()
     n.sync_slow(1)
     after_both = _thread_count()

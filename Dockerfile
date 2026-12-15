@@ -3,7 +3,8 @@
 #   - Rust 1.100.1 matches rust-toolchain.toml
 #   - uv 0.13.15, maturin 1.16.0, cargo-semver-checks 0.52.0
 #   - docker CLI 29.10.1 (static binary; the host engine version)
-#   - Python 3.12, 3.13, 3.14 are the supported interpreters (uv-managed)
+#   - Python 3.12, 3.13, 3.14 are the supported interpreters (uv-managed);
+#     3.14t (free-threaded) is present for the prototype experiment only
 #   - protobuf-compiler and libprotobuf-dev provide protoc and the well-known
 #     .proto includes for etcd-client's build script
 FROM rust:1.100.1-bookworm
@@ -30,7 +31,7 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
     UV_TOOL_DIR=/opt/uv/tools \
     UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_LINK_MODE=copy
-RUN uv python install 3.12 3.13 3.14 \
+RUN uv python install 3.12 3.13 3.14 3.14t \
  && uv tool install maturin==1.16.0
 
 # Docker CLI only (socket is mounted from the host at run time); static build

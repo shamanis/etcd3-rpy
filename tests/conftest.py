@@ -14,8 +14,6 @@ import os
 os.environ.setdefault("TESTCONTAINERS_RYUK_DISABLED", "true")
 
 import pytest  # noqa: E402
-from testcontainers.core.container import DockerContainer  # noqa: E402
-from testcontainers.core.waiting_utils import wait_for_logs  # noqa: E402
 
 # Pinned etcd: supported version per the project spec (3.5 line, latest patch).
 # The official image lives on gcr.io; the ghcr.io mirror does not serve 3.5.x.
@@ -32,7 +30,15 @@ _ETCD_COMMAND = (
 
 
 def start_etcd() -> tuple[object, str]:
-    """Start an etcd container; return (container, client URL)."""
+    """Start an etcd container; return (container, client URL).
+
+    testcontainers is imported lazily so that collecting the test tree in
+    a venv without it (the light matrix runs) still works; every caller
+    that actually starts a container needs the package installed.
+    """
+    from testcontainers.core.container import DockerContainer
+    from testcontainers.core.waiting_utils import wait_for_logs
+
     container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(ETCD_CLIENT_PORT)
     container.with_command(_ETCD_COMMAND)

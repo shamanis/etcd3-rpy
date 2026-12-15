@@ -10,6 +10,13 @@ repository.workspace = true
 # rlib is needed by the stub_gen binary; maturin ships the cdylib.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# abi3-py312 keeps one wheel per platform for CPython 3.12+. Free-threaded
+# builds have no abi3 before Python 3.15, so the experiment wheel for
+# CPython 3.14t is built with --no-default-features.
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py312"]
+
 [dependencies]
 etcd3-rpy-core = { path = "../core" }
 pyo3.workspace = true

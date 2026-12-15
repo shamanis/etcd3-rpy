@@ -1,5 +1,12 @@
 """Gate L1: cancel an RPC in flight; the future must be dropped promptly."""
 
+import os
+
+if os.environ.get("PROTOTYPE_EVENT_LOOP") == "uvloop":
+    import uvloop
+
+    uvloop.install()  # noqa: F401 - switches the default event loop policy
+
 import asyncio
 
 from etcd3_rpy import _native as n

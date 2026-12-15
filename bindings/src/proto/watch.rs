@@ -227,6 +227,25 @@ fn par_watch<'py>(
     })
 }
 
+/// Start a watch on everything under `prefix`; resolves to a [`WatchStream`].
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn par_watch_prefix<'py>(
+    py: Python<'py>,
+    client: &ProtoClient,
+    prefix: Vec<u8>,
+    scheme: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let scheme = Scheme::parse(scheme)?;
+    let mut client = client.client.clone();
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let stream = etcd3_rpy_core::proto::watch_prefix(&mut client, prefix)
+            .await
+            .map_err(map_client_error)?;
+        Ok(start_reader(scheme, stream))
+    })
+}
+
 /// Append an item to the W2 buffer and wake the token channel.
 fn push_w2(shared: &W2Shared, wake_tx: &tokio::sync::mpsc::Sender<()>, item: WatchItem) {
     let mut buffer = shared.buffer.lock().unwrap();
@@ -316,6 +335,7 @@ fn start_reader(scheme: Scheme, mut stream: etcd_client::WatchStream) -> WatchSt
 /// Register the module's functions and classes.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(par_watch, module)?)?;
+    module.add_function(wrap_pyfunction!(par_watch_prefix, module)?)?;
     module.add_class::<WatchStream>()?;
     module.add_class::<ProtoEvent>()?;
     Ok(())

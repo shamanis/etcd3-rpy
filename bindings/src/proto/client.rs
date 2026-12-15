@@ -81,6 +81,23 @@ fn par_range<'py>(
     })
 }
 
+/// Store `count` numbered keys under `prefix` in transactions of 128 puts.
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn proto_put_batch<'py>(
+    py: Python<'py>,
+    client: &ProtoClient,
+    prefix: Vec<u8>,
+    count: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut client = client.client.clone();
+    bridge(py, async move {
+        etcd3_rpy_core::proto::put_batch(&mut client, prefix, count)
+            .await
+            .map(|_| ())
+    })
+}
+
 /// Synthetic no-op: one bridge crossing, no work.
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -190,6 +207,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(par_connect, module)?)?;
     module.add_function(wrap_pyfunction!(par_put, module)?)?;
     module.add_function(wrap_pyfunction!(par_range, module)?)?;
+    module.add_function(wrap_pyfunction!(proto_put_batch, module)?)?;
     module.add_function(wrap_pyfunction!(par_noop, module)?)?;
     module.add_function(wrap_pyfunction!(par_slow, module)?)?;
     module.add_function(wrap_pyfunction!(par_boom, module)?)?;

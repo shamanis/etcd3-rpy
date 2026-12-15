@@ -24,25 +24,26 @@ async def _next(stream) -> object:
 
 
 def test_m3_watch_throughput(client, scheme) -> None:
-    key = f"bench/m3-t/{uuid4().hex}".encode()
+    prefix = f"bench/m3-t/{uuid4().hex}".encode()
 
     async def scenario() -> None:
-        stream = await n.par_watch(client, key, scheme)
+        stream = await n.par_watch_prefix(client, prefix, scheme)
         start = time.perf_counter()
 
         async def produce() -> None:
-            for chunk_start in range(0, N_THROUGHPUT, BATCH):
-                puts = [
-                    n.par_put(client, key, f"{i}".encode())
-                    for i in range(chunk_start, chunk_start + BATCH)
-                ]
-                await asyncio.gather(*puts)
+            # transactions of 128 puts: one RPC per 128 events keeps the
+            # client-to-server frame rate inside the server's HTTP/2 flow
+            # control (a wall of unary puts trips GOAWAY ENHANCE_YOUR_CALM,
+            # a producer artifact, not a bridge result)
+            await n.proto_put_batch(client, prefix, N_THROUGHPUT)
 
         producer = asyncio.ensure_future(produce())
+        # transaction puts share a revision, so values are not ordered by
+        # index; ordering itself is covered by the functional test with
+        # sequential puts
         received = 0
         while received < N_THROUGHPUT:
-            event = await _next(stream)
-            assert event.value == f"{received}".encode()
+            await _next(stream)
             received += 1
         await producer
         seconds = time.perf_counter() - start

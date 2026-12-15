@@ -4,6 +4,13 @@ Delivery must not block the exit; the process terminates itself while the
 call is pending.
 """
 
+import os
+
+if os.environ.get("PROTOTYPE_EVENT_LOOP") == "uvloop":
+    import uvloop
+
+    uvloop.install()  # noqa: F401 - switches the default event loop policy
+
 import asyncio
 import os
 

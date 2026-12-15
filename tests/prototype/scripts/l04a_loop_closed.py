@@ -4,6 +4,13 @@ The process must exit cleanly; anything printed to stderr counts as
 cosmetic, not as a blocker.
 """
 
+import os
+
+if os.environ.get("PROTOTYPE_EVENT_LOOP") == "uvloop":
+    import uvloop
+
+    uvloop.install()  # noqa: F401 - switches the default event loop policy
+
 import asyncio
 
 from etcd3_rpy import _native as n

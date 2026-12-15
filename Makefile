@@ -40,11 +40,12 @@ TEST_INTEGRATION_CMD = set -e; \
 	done
 
 # Prototype checks in one pass on the default interpreter (3.12): gates,
-# watch schemes and error classes; benchmarks are excluded.
+# watch schemes and error classes; benchmarks are excluded. uvloop is only
+# needed by the one-off uvloop experiment.
 PROTO_CMD = set -e; \
 	ls target/wheels/*.whl >/dev/null || { echo "no wheel in target/wheels - run make build first"; exit 1; }; \
 	uv venv --clear --python 3.12 .venv; \
-	uv pip install -q --python .venv pytest testcontainers target/wheels/*.whl; \
+	uv pip install -q --python .venv pytest testcontainers uvloop target/wheels/*.whl; \
 	.venv/bin/pytest -q tests/prototype -m "not bench"
 
 # Prototype benchmarks on the default interpreter (3.12).
@@ -53,6 +54,19 @@ PROTO_BENCH_CMD = set -e; \
 	uv venv --clear --python 3.12 .venv; \
 	uv pip install -q --python .venv pytest testcontainers target/wheels/*.whl; \
 	.venv/bin/pytest -q tests/prototype -m bench
+
+# One-off experiment: build without abi3 for free-threaded CPython 3.14
+# and run every functional check plus the shared-client stress with the
+# GIL disabled. The image ships the 3.14t interpreter for this purpose
+# only; the stress test skips itself on GIL builds.
+PROTO_314T_CMD = set -e; \
+	uv venv --clear --python 3.14t .venv-314t; \
+	rm -rf target/wheels-314t; \
+	maturin build -q --no-default-features -o target/wheels-314t -m bindings/Cargo.toml -i .venv-314t/bin/python3.14t; \
+	uv pip install -q --python .venv-314t pytest testcontainers target/wheels-314t/etcd3_rpy-*cp314t*.whl; \
+	PYTHON_GIL=0 .venv-314t/bin/python -c "import sys; assert sys._is_gil_enabled() is False; print(314, sys.version.split()[0], sys._is_gil_enabled())"; \
+	PYTHON_GIL=0 .venv-314t/bin/pytest -q tests/prototype -m "not bench"; \
+	echo "314t run done"
 
 SEMVER_CMD = set -e; \
 	BASELINE=$${SEMVER_BASE:-$$(git rev-list HEAD -- core | sed -n 2p)}; \
@@ -70,6 +84,7 @@ CI_CMD = set -e; \
 	echo "== stubs =="; $(STUBS_CMD); \
 	git diff --exit-code -- python/ && echo "stubs are up to date"; \
 	echo "== mypy =="; \
+	rm -rf .venv; \
 	uv sync; \
 	uv pip install -q --python .venv target/wheels/*.whl; \
 	.venv/bin/mypy; \
@@ -79,7 +94,7 @@ CI_CMD = set -e; \
 	echo "== bench compile =="; cargo bench --workspace --no-run; \
 	echo "ALL CHECKS PASSED"
 
-.PHONY: dev build test test-integration proto proto-bench lint format stubs bench semver ci
+.PHONY: dev build test test-integration proto proto-bench proto-314t lint format stubs bench semver ci
 
 ## Open an interactive shell in the dev container.
 dev:
@@ -104,6 +119,10 @@ proto:
 ## Prototype benchmarks.
 proto-bench:
 	$(RUN) '$(PROTO_BENCH_CMD)'
+
+## One-off experiment: the gates on free-threaded CPython 3.14.
+proto-314t:
+	$(RUN) '$(PROTO_314T_CMD)'
 
 ## rustfmt check and clippy, warnings are errors.
 lint:
