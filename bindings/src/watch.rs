@@ -1,19 +1,19 @@
 //! The watch sub-API: a stream of events on one key, with Rust-side
 //! buffering and one bridge crossing per batch.
 //!
-//! The slow path of `__anext__` is two-phase: the awaitable waits for the
-//! wake-up token on the bridge and pops the buffer only when the waiting
-//! coroutine actually resumed. A cancelled wait therefore leaves every
-//! event in the buffer - the same contract as `asyncio.Queue.get()`.
+//! The fast path of `__anext__` pops the buffer natively; the slow path is
+//! a small Python coroutine (`etcd3_rpy._watch`) that waits for the
+//! wake-up on the bridge and pops only after the awaiting coroutine
+//! actually resumed. A cancelled wait therefore leaves every event in the
+//! buffer - the same contract as `asyncio.Queue.get()`.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use etcd3_rpy_core::client::Client as CoreClient;
 use etcd3_rpy_core::model::Event as CoreEvent;
 use etcd3_rpy_core::stream::{EventStream, Next as CoreNext};
-use pyo3::IntoPyObjectExt;
 use pyo3::conversion::IntoPyObject;
-use pyo3::exceptions::{PyStopAsyncIteration, PyStopIteration};
+use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -89,64 +89,6 @@ impl Event {
     }
 }
 
-/// The awaitable of the slow path: wait for the wake-up token, then pop the
-/// buffer. Stateless - every `__next__` step either finishes the await or
-/// yields the next wake-up future for the driver to await.
-// An internal detail of the slow path: never named in a stub, users only
-// ever await it through `__anext__`.
-#[pyclass]
-struct WatchAwaitable {
-    stream: Weak<EventStream>,
-}
-
-impl WatchAwaitable {
-    fn new(stream: &Arc<EventStream>) -> Self {
-        Self {
-            stream: Arc::downgrade(stream),
-        }
-    }
-}
-
-// The driver of `await` iterates this object: every step returns either the
-// wake-up future (to be awaited) or raises `StopIteration` with the event.
-#[pymethods]
-impl WatchAwaitable {
-    fn __iter__(&self) -> Self {
-        WatchAwaitable {
-            stream: self.stream.clone(),
-        }
-    }
-
-    fn __await__(&self) -> Self {
-        self.__iter__()
-    }
-
-    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let stream = match self.stream.upgrade() {
-            Some(stream) => stream,
-            // The stream is gone: the await is over.
-            None => return Err(PyStopAsyncIteration::new_err(())),
-        };
-        match stream.try_next() {
-            CoreNext::Event(event) => {
-                let value = Event::new(event).into_py_any(py)?;
-                Err(PyStopIteration::new_err((value,)))
-            }
-            CoreNext::Ended(None) => Err(PyStopAsyncIteration::new_err(())),
-            CoreNext::Ended(Some(err)) => Err(exceptions::map_error(py, err)),
-            CoreNext::Pending => {
-                let stream = Arc::downgrade(&stream);
-                future_into_py(py, async move {
-                    if let Some(stream) = stream.upgrade() {
-                        stream.wait_wake().await;
-                    }
-                    Ok(())
-                })
-            }
-        }
-    }
-}
-
 /// The Python-facing watch stream of the async client.
 #[gen_stub_pyclass]
 #[pyclass]
@@ -159,6 +101,17 @@ impl AsyncWatchStream {
     fn from_core(stream: EventStream) -> Self {
         Self {
             inner: Arc::new(stream),
+        }
+    }
+
+    /// The result of one buffer check for the Python slow path: `Some`
+    /// event, `None` for "still empty" — errors raise directly.
+    fn take<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, Event>>> {
+        match self.inner.try_next() {
+            CoreNext::Event(event) => Ok(Some(Event::new(event).into_pyobject(py)?)),
+            CoreNext::Ended(None) => Err(PyStopAsyncIteration::new_err(())),
+            CoreNext::Ended(Some(err)) => Err(exceptions::map_error(py, err)),
+            CoreNext::Pending => Ok(None),
         }
     }
 }
@@ -189,12 +142,17 @@ impl AsyncWatchStream {
     ))]
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self.inner.try_next() {
-            // Fast path: an event is buffered, resolve without a crossing.
+            // Fast path: an event is buffered, resolve without a crossing
+            // and without a Python frame.
             next @ (CoreNext::Event(_) | CoreNext::Ended(_)) => resolved(py, next),
-            // Slow path: one crossing for the wake-up, pop on resume.
+            // Slow path: a Python coroutine waits for the wake-up and pops
+            // after the awaiting coroutine actually resumed; a cancelled
+            // wait therefore leaves every event in the buffer. One frame
+            // per batch, not per event.
             CoreNext::Pending => {
-                let awaitable = WatchAwaitable::new(&self.inner);
-                Ok(awaitable.into_pyobject(py)?.into_any())
+                let module = py.import("etcd3_rpy._watch")?;
+                let helper = module.getattr("next_after_wake")?;
+                helper.call1((self.clone(),))
             }
         }
     }
@@ -257,10 +215,34 @@ impl AsyncWatch {
     }
 }
 
+/// One buffer check for the Python slow path (`etcd3_rpy._watch`): an
+/// event, or `None` for "still empty" — ends and errors raise. Deliberately
+/// out of the stubs: it belongs to the internal slow path.
+#[pyfunction]
+fn _watch_take<'py>(
+    py: Python<'py>,
+    stream: &'py AsyncWatchStream,
+) -> PyResult<Option<Bound<'py, Event>>> {
+    stream.take(py)
+}
+
+/// The wake-up awaitable for the Python slow path: one bridge crossing that
+/// resolves when the reader reports fresh data or termination.
+#[pyfunction]
+fn _watch_wake<'py>(py: Python<'py>, stream: &AsyncWatchStream) -> PyResult<Bound<'py, PyAny>> {
+    let inner = stream.inner.clone();
+    future_into_py(py, async move {
+        inner.wait_wake().await;
+        Ok(())
+    })
+}
+
 /// Register the module's classes.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Event>()?;
     module.add_class::<AsyncWatch>()?;
     module.add_class::<AsyncWatchStream>()?;
+    module.add_function(wrap_pyfunction!(_watch_take, module)?)?;
+    module.add_function(wrap_pyfunction!(_watch_wake, module)?)?;
     Ok(())
 }

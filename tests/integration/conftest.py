@@ -13,6 +13,9 @@ import os
 # up by its `with container:` block, so the reaper is not needed.
 os.environ.setdefault("TESTCONTAINERS_RYUK_DISABLED", "true")
 
+from collections.abc import Iterator  # noqa: E402
+from typing import Any  # noqa: E402
+
 import pytest  # noqa: E402
 from testcontainers.core.container import DockerContainer  # noqa: E402
 from testcontainers.core.waiting_utils import wait_for_logs  # noqa: E402
@@ -31,14 +34,46 @@ _ETCD_COMMAND = (
 )
 
 
-@pytest.fixture(scope="session")
-def etcd_url() -> str:
-    """Start an etcd container and yield the client URL on the host."""
+def start_etcd() -> tuple[Any, str]:
+    """Start a private etcd container; return `(container, client_url)`.
+
+    The caller owns the container and stops it (a `with container:` block
+    is the usual way).
+    """
     container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(ETCD_CLIENT_PORT)
     container.with_command(_ETCD_COMMAND)
+    container.start()
+    wait_for_logs(container, "ready to serve client requests", timeout=60)
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(ETCD_CLIENT_PORT)
+    return container, f"http://{host}:{port}"
+
+
+def container_url(container: Any) -> str:
+    """The client URL of a (re)started container."""
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(ETCD_CLIENT_PORT)
+    return f"http://{host}:{port}"
+
+
+@pytest.fixture(scope="session")
+def etcd_url() -> Iterator[str]:
+    """Start an etcd container and yield the client URL on the host."""
+    container, url = start_etcd()
     with container:
-        wait_for_logs(container, "ready to serve client requests", timeout=60)
-        host = container.get_container_host_ip()
-        port = container.get_exposed_port(ETCD_CLIENT_PORT)
-        yield f"http://{host}:{port}"
+        yield url
+
+
+@pytest.fixture
+def own_etcd_url() -> Iterator[tuple[Any, str]]:
+    """A private etcd instance a test may stop or restart mid-run."""
+    container, url = start_etcd()
+    try:
+        yield container, url
+    finally:
+        # The test may have already removed the container by force.
+        import contextlib
+
+        with contextlib.suppress(Exception):
+            container.stop(force=True)
