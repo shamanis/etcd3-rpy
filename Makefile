@@ -15,7 +15,7 @@ dev:
 
 ## Rust build plus sdist and wheel of the container platform.
 build:
-	@echo "make build: not filled in yet (task 4.4)"
+	$(RUN) 'set -e; cargo build --workspace; maturin build -m bindings/Cargo.toml; maturin sdist -m bindings/Cargo.toml; ls -lh target/wheels'
 
 ## Cargo tests plus Python tests under every supported Python.
 test:
@@ -35,7 +35,7 @@ format:
 
 ## Regenerate the committed type stubs for the native module.
 stubs:
-	@echo "make stubs: not filled in yet (task 4.3)"
+	$(RUN) 'cargo run -p etcd3-rpy-bindings --bin stub_gen'
 
 ## Run the benchmarks.
 bench:
