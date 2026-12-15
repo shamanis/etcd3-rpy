@@ -2,9 +2,117 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import typing
 __all__ = [
+    "DropFlag",
+    "ProtoClient",
+    "ProtoEvent",
+    "WatchStream",
+    "par_boom",
+    "par_connect",
+    "par_noop",
+    "par_put",
+    "par_range",
+    "par_slow",
+    "par_watch",
+    "sync_connect",
+    "sync_put",
+    "sync_range",
+    "sync_slow",
     "version",
 ]
+
+@typing.final
+class DropFlag:
+    r"""
+    Shared flag flipped when the awaited Rust future is dropped; lets the
+    cancellation checks observe the drop.
+    """
+    ...
+
+@typing.final
+class ProtoClient:
+    r"""
+    A connection to etcd shared by the prototype operations.
+    """
+    ...
+
+@typing.final
+class ProtoEvent:
+    r"""
+    The Python-visible event object.
+    """
+    @property
+    def key(self) -> builtins.list[builtins.int]: ...
+    @property
+    def value(self) -> typing.Optional[builtins.list[builtins.int]]: ...
+    @property
+    def is_delete(self) -> builtins.bool: ...
+    @property
+    def revision(self) -> builtins.int: ...
+
+@typing.final
+class WatchStream:
+    r"""
+    The Python-facing watch stream.
+    """
+    ...
+
+def par_boom() -> typing.Any:
+    r"""
+    Synthetic panic inside the bridge task; the panic must surface as an
+    exception, never abort the process.
+    """
+
+def par_connect(endpoints: typing.Sequence[builtins.str]) -> typing.Any:
+    r"""
+    Connect to etcd; resolves to a [`ProtoClient`].
+    """
+
+def par_noop(value: builtins.int) -> typing.Any:
+    r"""
+    Synthetic no-op: one bridge crossing, no work.
+    """
+
+def par_put(client: ProtoClient, key: typing.Sequence[builtins.int], value: typing.Sequence[builtins.int]) -> typing.Any:
+    r"""
+    Store a key-value pair.
+    """
+
+def par_range(client: ProtoClient, key: typing.Sequence[builtins.int]) -> typing.Any:
+    r"""
+    Read one key; resolves to `bytes | None`.
+    """
+
+def par_slow(delay_ms: builtins.int, flag: DropFlag) -> typing.Any:
+    r"""
+    Synthetic delay on the async runtime; flips `flag` when dropped.
+    """
+
+def par_watch(client: ProtoClient, key: typing.Sequence[builtins.int], scheme: builtins.str) -> typing.Any:
+    r"""
+    Start a watch; resolves to a [`WatchStream`].
+    """
+
+def sync_connect(endpoints: typing.Sequence[builtins.str]) -> ProtoClient:
+    r"""
+    Connect to etcd on the sync runtime; the GIL is released for the call.
+    """
+
+def sync_put(client: ProtoClient, key: typing.Sequence[builtins.int], value: typing.Sequence[builtins.int]) -> None:
+    r"""
+    Store a key-value pair on the sync runtime.
+    """
+
+def sync_range(client: ProtoClient, key: typing.Sequence[builtins.int]) -> typing.Optional[builtins.list[builtins.int]]:
+    r"""
+    Read one key on the sync runtime.
+    """
+
+def sync_slow(delay_ms: builtins.int) -> None:
+    r"""
+    Synthetic blocking delay on the sync runtime, for the GIL-release check.
+    """
 
 def version() -> builtins.str:
     r"""

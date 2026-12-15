@@ -4,6 +4,8 @@
 #   - uv 0.13.15, maturin 1.16.0, cargo-semver-checks 0.52.0
 #   - docker CLI 29.10.1 (static binary; the host engine version)
 #   - Python 3.12, 3.13, 3.14 are the supported interpreters (uv-managed)
+#   - protobuf-compiler and libprotobuf-dev provide protoc and the well-known
+#     .proto includes for etcd-client's build script
 FROM rust:1.100.1-bookworm
 
 ARG TARGETARCH
@@ -12,6 +14,7 @@ ARG SEMVER_CHECKS_VERSION=0.52.0
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates xz-utils \
+      protobuf-compiler libprotobuf-dev \
  && rm -rf /var/lib/apt/lists/*
 
 # rustfmt and clippy are required by `make lint`; the base image ships a full

@@ -28,6 +28,8 @@ Every `make` target runs inside that container:
 | `make build` | Rust build, sdist and wheel of the container platform |
 | `make test` | cargo tests plus Python tests on 3.12, 3.13 and 3.14 (unit and doctest) |
 | `make test-integration` | integration tests against etcd 3.5 in a test container (needs Docker) |
+| `make proto` | prototype checks: lifecycle gates, watch schemes, error classes |
+| `make proto-bench` | prototype benchmarks (bridge crossings, watch schemes, sync scaling) |
 | `make lint` | rustfmt check and clippy, warnings are errors |
 | `make format` | format all Rust code |
 | `make stubs` | regenerate the committed type stubs for the native module |

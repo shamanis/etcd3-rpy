@@ -10,8 +10,13 @@ repository.workspace = true
 # Explicit, to keep the pure-Rust contract visible.
 crate-type = ["rlib"]
 
+[dependencies]
+etcd-client = "=0.21.1"
+tonic = "0.14"
+
 [dev-dependencies]
 criterion.workspace = true
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [[bench]]
 name = "skeleton"

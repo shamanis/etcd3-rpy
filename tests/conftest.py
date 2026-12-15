@@ -1,4 +1,4 @@
-"""Shared fixtures for integration tests: an etcd container per pytest run.
+"""Shared fixtures for tests that need etcd: one container per pytest run.
 
 Testcontainers starts etcd on the host Docker engine (the socket is mounted
 into the dev container), so no fixed ports are occupied and every run is
@@ -31,14 +31,21 @@ _ETCD_COMMAND = (
 )
 
 
-@pytest.fixture(scope="session")
-def etcd_url() -> str:
-    """Start an etcd container and yield the client URL on the host."""
+def start_etcd() -> tuple[object, str]:
+    """Start an etcd container; return (container, client URL)."""
     container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(ETCD_CLIENT_PORT)
     container.with_command(_ETCD_COMMAND)
+    container.start()
+    wait_for_logs(container, "ready to serve client requests", timeout=60)
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(ETCD_CLIENT_PORT)
+    return container, f"http://{host}:{port}"
+
+
+@pytest.fixture(scope="session")
+def etcd_url() -> str:
+    """Start an etcd container and yield the client URL on the host."""
+    container, url = start_etcd()
     with container:
-        wait_for_logs(container, "ready to serve client requests", timeout=60)
-        host = container.get_container_host_ip()
-        port = container.get_exposed_port(ETCD_CLIENT_PORT)
-        yield f"http://{host}:{port}"
+        yield url

@@ -5,6 +5,8 @@
 
 #![deny(unsafe_code)]
 
+mod proto;
+
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
@@ -16,8 +18,23 @@ fn version() -> &'static str {
 }
 
 #[pymodule]
-fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Name the crate's lazy runtime threads before anything spawns them.
+    proto::runtime::configure_async_runtime();
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add("ProtoError", py.get_type::<proto::error::ProtoError>())?;
+    m.add(
+        "ProtoUnavailable",
+        py.get_type::<proto::error::ProtoUnavailable>(),
+    )?;
+    m.add("ProtoGrpc", py.get_type::<proto::error::ProtoGrpc>())?;
+    // Make the bridge crate's panic exception catchable from Python.
+    m.add(
+        "RustPanic",
+        py.get_type::<pyo3_async_runtimes::err::RustPanic>(),
+    )?;
+    proto::client::register(m)?;
+    proto::watch::register(m)?;
     Ok(())
 }
 

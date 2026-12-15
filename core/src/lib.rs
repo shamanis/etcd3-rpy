@@ -6,6 +6,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod proto;
+
 /// The core version, as reported by the Python package.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

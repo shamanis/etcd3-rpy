@@ -26,6 +26,7 @@ TEST_CMD = set -e; cargo test --workspace; \
 	  uv venv --clear --python $$py .venv-$$py; \
 	  uv pip install -q --python .venv-$$py pytest target/wheels/*.whl; \
 	  .venv-$$py/bin/pytest -q -m "not integration" tests/unit; \
+	  .venv-$$py/bin/pytest -q -m "not integration and not bench" tests/prototype; \
 	  .venv-$$py/bin/pytest -q --doctest-modules --pyargs etcd3_rpy; \
 	done
 
@@ -35,8 +36,23 @@ TEST_INTEGRATION_CMD = set -e; \
 	  echo "=== Python $$py (integration) ==="; \
 	  uv venv --clear --python $$py .venv-$$py; \
 	  uv pip install -q --python .venv-$$py pytest testcontainers target/wheels/*.whl; \
-	  .venv-$$py/bin/pytest -q -m integration tests/integration; \
+	  .venv-$$py/bin/pytest -q -m integration tests/prototype/integration tests/integration; \
 	done
+
+# Prototype checks in one pass on the default interpreter (3.12): gates,
+# watch schemes and error classes; benchmarks are excluded.
+PROTO_CMD = set -e; \
+	ls target/wheels/*.whl >/dev/null || { echo "no wheel in target/wheels - run make build first"; exit 1; }; \
+	uv venv --clear --python 3.12 .venv; \
+	uv pip install -q --python .venv pytest testcontainers target/wheels/*.whl; \
+	.venv/bin/pytest -q tests/prototype -m "not bench"
+
+# Prototype benchmarks on the default interpreter (3.12).
+PROTO_BENCH_CMD = set -e; \
+	ls target/wheels/*.whl >/dev/null || { echo "no wheel in target/wheels - run make build first"; exit 1; }; \
+	uv venv --clear --python 3.12 .venv; \
+	uv pip install -q --python .venv pytest testcontainers target/wheels/*.whl; \
+	.venv/bin/pytest -q tests/prototype -m bench
 
 SEMVER_CMD = set -e; \
 	BASELINE=$${SEMVER_BASE:-$$(git rev-list HEAD -- core | sed -n 2p)}; \
@@ -63,7 +79,7 @@ CI_CMD = set -e; \
 	echo "== bench compile =="; cargo bench --workspace --no-run; \
 	echo "ALL CHECKS PASSED"
 
-.PHONY: dev build test test-integration lint format stubs bench semver ci
+.PHONY: dev build test test-integration proto proto-bench lint format stubs bench semver ci
 
 ## Open an interactive shell in the dev container.
 dev:
@@ -80,6 +96,14 @@ test:
 ## Integration tests against etcd in a test container.
 test-integration:
 	$(RUN) '$(TEST_INTEGRATION_CMD)'
+
+## Prototype checks: lifecycle gates, watch schemes, error classes.
+proto:
+	$(RUN) '$(PROTO_CMD)'
+
+## Prototype benchmarks.
+proto-bench:
+	$(RUN) '$(PROTO_BENCH_CMD)'
 
 ## rustfmt check and clippy, warnings are errors.
 lint:
