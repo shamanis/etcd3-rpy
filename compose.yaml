@@ -19,6 +19,9 @@ services:
       - uv-cache:/root/.cache/uv
     environment:
       CARGO_TERM_COLOR: always
+      # Testcontainers: sibling containers publish ports on the host engine,
+      # reachable from here via the host gateway, not 127.0.0.1.
+      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
     command: ["sleep", "infinity"]
     tty: true
     stdin_open: true
