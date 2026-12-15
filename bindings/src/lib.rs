@@ -5,6 +5,16 @@
 
 #![deny(unsafe_code)]
 
+mod bridge;
+mod client;
+mod convert;
+mod exceptions;
+mod kv;
+mod runtime;
+#[cfg(debug_assertions)]
+mod test_hooks;
+mod watch;
+
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
@@ -16,8 +26,21 @@ fn version() -> &'static str {
 }
 
 #[pymodule]
-fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(runtime::configure, m)?)?;
+    // Make the bridge crate's panic exception catchable from Python; it is
+    // re-exported by the package so users can catch it without importing
+    // the bridge crate's module.
+    m.add(
+        "RustPanic",
+        py.get_type::<pyo3_async_runtimes::err::RustPanic>(),
+    )?;
+    client::register(m)?;
+    kv::register(m)?;
+    watch::register(m)?;
+    #[cfg(debug_assertions)]
+    test_hooks::register(py, m)?;
     Ok(())
 }
 
