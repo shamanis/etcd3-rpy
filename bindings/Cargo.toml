@@ -1,0 +1,16 @@
+[package]
+name = "etcd3-rpy-bindings"
+description = "PyO3 bindings for etcd3-rpy: type conversions and the bridge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# rlib is needed by the stub_gen binary; maturin ships the cdylib.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+etcd3-rpy-core = { path = "../core" }
+pyo3.workspace = true
+pyo3-stub-gen.workspace = true

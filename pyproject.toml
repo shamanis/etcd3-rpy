@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "etcd3-rpy"
+version = "0.0.0"
+description = "Async-first Python client for etcd with a Rust core."
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Petr Bondarenko" }]
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "mypy>=2.4",
+    "testcontainers>=4.15",
+]
+
+[tool.uv]
+# The package is installed as a prebuilt wheel (make build), never built by uv.
+package = false
+
+[tool.maturin]
+python-source = "python"
+module-name = "etcd3_rpy._native"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]
+markers = [
+    "integration: starts etcd in a test container (deselect with '-m \"not integration\"')",
+]
+
+[tool.mypy]
+strict = true
+mypy_path = ["python"]
+files = ["python/etcd3_rpy"]
