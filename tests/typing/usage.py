@@ -5,8 +5,6 @@ This file is part of the mypy run in `make ci`; a stub that loses a type
 """
 
 import asyncio
-from collections.abc import AsyncIterator
-
 from etcd3_rpy import AsyncClient, AsyncWatchStream, EtcdError, Event, KeyValue
 
 
@@ -27,7 +25,7 @@ async def follow_stream(endpoints: list[str], key: bytes, count: int) -> list[Ev
         stream: AsyncWatchStream = await client.watch.watch(key)
         async with stream:
             events: list[Event] = []
-            async for event in stream as AsyncIterator[Event]:
+            async for event in stream:
                 events.append(event)
                 if len(events) >= count:
                     return events
@@ -37,12 +35,13 @@ async def follow_stream(endpoints: list[str], key: bytes, count: int) -> list[Ev
 
 
 def main() -> None:
-    value = asyncio.run(use_client(["http://127.0.0.1:2379"], b"typing/key", b"v"))
-    assert isinstance(value, bytes)
+    # The file is a type-checking fixture; running it only proves the
+    # stubs install and import. No etcd is implied at these addresses.
     try:
+        value = asyncio.run(use_client(["http://127.0.0.1:2379"], b"typing/key", b"v"))
+        assert isinstance(value, bytes)
         asyncio.run(follow_stream(["http://127.0.0.1:2379"], b"typing/key", 0))
     except EtcdError:
-        # No etcd in this environment: the types are what we check here.
         pass
 
 

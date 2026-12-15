@@ -32,7 +32,15 @@ def _hooks():
 
 
 def _thread_names() -> set[str]:
-    return {path.read_text().strip() for path in Path("/proc/self/task").glob("*/comm")}
+    # Threads come and go: an entry can vanish between the glob and the
+    # read, that is not an error.
+    names: set[str] = set()
+    for path in Path("/proc/self/task").glob("*/comm"):
+        try:
+            names.add(path.read_text().strip())
+        except FileNotFoundError:
+            continue
+    return names
 
 
 def test_configure_tunes_the_runtime_before_the_first_operation() -> None:

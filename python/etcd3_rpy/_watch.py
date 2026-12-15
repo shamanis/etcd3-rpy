@@ -10,8 +10,8 @@ events, not per event.
 
 from typing import Any
 
-from etcd3_rpy._native import _watch_take as _take
-from etcd3_rpy._native import _watch_wake as _wake
+from etcd3_rpy._native import _watch_take as _take  # type: ignore[attr-defined]  # added from Rust
+from etcd3_rpy._native import _watch_wake as _wake  # type: ignore[attr-defined]  # added from Rust
 
 
 async def next_after_wake(stream: Any) -> Any:

@@ -57,8 +57,11 @@ impl KeyValue {
         self.inner.lease
     }
 
-    fn __eq__(&self, other: &KeyValue) -> bool {
-        self.inner == other.inner
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        match other.extract::<pyo3::PyRef<'_, KeyValue>>() {
+            Ok(other) => self.inner == other.inner,
+            Err(_) => false,
+        }
     }
 
     fn __hash__(&self) -> u64 {
@@ -112,8 +115,11 @@ impl ResponseHeader {
         self.inner.raft_term
     }
 
-    fn __eq__(&self, other: &ResponseHeader) -> bool {
-        self.inner == other.inner
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        match other.extract::<pyo3::PyRef<'_, ResponseHeader>>() {
+            Ok(other) => self.inner == other.inner,
+            Err(_) => false,
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -148,8 +154,11 @@ impl PutResponse {
         }
     }
 
-    fn __eq__(&self, other: &PutResponse) -> bool {
-        self.inner == other.inner
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        match other.extract::<pyo3::PyRef<'_, PutResponse>>() {
+            Ok(other) => self.inner == other.inner,
+            Err(_) => false,
+        }
     }
 
     fn __repr__(&self) -> String {

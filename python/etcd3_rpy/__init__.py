@@ -5,7 +5,7 @@
 '0.0.0'
 """
 
-from etcd3_rpy._native import (
+from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is added from Rust
     AsyncClient as AsyncClient,
     AsyncKv as AsyncKv,
     AsyncWatch as AsyncWatch,

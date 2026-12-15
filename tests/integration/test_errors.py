@@ -108,6 +108,8 @@ def test_client_survives_etcd_restart() -> None:
             return False
 
     async def wait_healthy() -> None:
+        # docker's run(detach=True) does not wait for readiness, and the
+        # first operation must not race etcd's startup.
         for _ in range(100):
             if healthy():
                 return
@@ -118,6 +120,7 @@ def test_client_survives_etcd_restart() -> None:
         client = await AsyncClient.connect([url])
         try:
             key = f"errors/restart/{uuid4().hex}".encode()
+            await wait_healthy()
             await client.kv.put(key, b"before")
 
             etcd.stop(timeout=5)

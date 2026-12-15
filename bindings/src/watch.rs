@@ -62,8 +62,11 @@ impl Event {
         self.inner.prev_kv.clone().map(crate::kv::KeyValue::new)
     }
 
-    fn __eq__(&self, other: &Event) -> bool {
-        self.inner == other.inner
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        match other.extract::<pyo3::PyRef<'_, Event>>() {
+            Ok(other) => self.inner == other.inner,
+            Err(_) => false,
+        }
     }
 
     fn __hash__(&self) -> u64 {
@@ -167,7 +170,7 @@ impl AsyncWatchStream {
     }
 
     #[gen_stub(override_return_type(
-        type_repr = "typing.Awaitable[builtins.bool]",
+        type_repr = "typing.Awaitable[None]",
         imports = ("typing"),
     ))]
     fn __aexit__<'py>(
@@ -180,7 +183,7 @@ impl AsyncWatchStream {
         let inner = self.inner.clone();
         future_into_py(py, async move {
             inner.close().await;
-            Ok(false)
+            Ok(())
         })
     }
 }

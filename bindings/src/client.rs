@@ -93,7 +93,7 @@ impl AsyncClient {
 
     /// Leaving the context closes the client.
     #[gen_stub(override_return_type(
-        type_repr = "typing.Awaitable[builtins.bool]",
+        type_repr = "typing.Awaitable[None]",
         imports = ("typing"),
     ))]
     fn __aexit__<'py>(
@@ -106,7 +106,7 @@ impl AsyncClient {
         let client = self.core.clone();
         future_into_py(py, async move {
             client.close();
-            Ok(false)
+            Ok(())
         })
     }
 
@@ -170,9 +170,8 @@ impl Client {
         _exc_type: &Bound<'_, PyAny>,
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) -> bool {
+    ) {
         self.core.close();
-        false
     }
 
     fn __repr__(&self) -> &'static str {
