@@ -5,7 +5,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 
 fn skeleton(c: &mut Criterion) {
-    c.bench_function("skeleton/noop", |b| b.iter(std::hint::black_box));
+    c.bench_function("skeleton/noop", |b| b.iter(|| std::hint::black_box(0u64)));
 }
 
 criterion_group!(benches, skeleton);
