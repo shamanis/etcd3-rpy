@@ -51,10 +51,11 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 ### What is in the package
 
 - `AsyncClient` / `Client` — the two clients; `client.kv` holds `put`,
-  `get`, `get_range`, `delete` and `compact`; `client.watch.watch(key,
+  `get`, `get_range`, `delete`, `compact` and `txn`; `client.watch.watch(key,
   ...)` streams events for a key, a range or a prefix, async and sync
 - `KeyValue`, `PutResponse`, `GetResponse`, `DeleteResponse`,
   `CompactionResponse`, `ResponseHeader`, `Event` — the data model
+- `Compare`, `TxnOp`, `TxnResponse` — the transaction vocabulary
 - `prefix_range_end(prefix)` — the end of the range covering a prefix
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
@@ -191,6 +192,98 @@ Bad arguments — an empty key, contradictory range selectors, negative
 numbers, unknown `sort_order`/`sort_target` names — raise
 `EtcdInvalidArgument` before anything is sent to etcd.
 
+### Transacting
+
+`kv.txn` applies a list of operations atomically, choosing the branch by
+its comparisons: every comparison of `compare` must hold for `success`
+to run, otherwise `failure` runs. Both are lists of `TxnOp` objects,
+`compare` is a list of `Compare` objects, and all three are
+keyword-only and empty by default.
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import Compare, TxnOp
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        await client.kv.put(b"svc/state", b"primary")
+
+        # Replace the value only while it is still what we read.
+        replaced = await client.kv.txn(
+            compare=[Compare.value(b"svc/state", "EQUAL", b"primary")],
+            success=[TxnOp.put(b"svc/state", b"standby")],
+        )
+        assert replaced.succeeded
+
+        # The compare no longer holds: the failure branch runs and reads
+        # what is actually stored.
+        stored = await client.kv.txn(
+            compare=[Compare.value(b"svc/state", "EQUAL", b"primary")],
+            success=[TxnOp.put(b"svc/state", b"primary")],
+            failure=[TxnOp.get(b"svc/state")],
+        )
+        assert not stored.succeeded
+        print(stored.responses[0].kvs[0].value)  # b"standby"
+
+
+asyncio.run(main())
+```
+
+A `succeeded` of `False` does not mean the call failed — it means the
+`failure` branch ran. The response carries the whole-transaction
+revision in `header.revision` and the answers of the executed branch in
+`responses`, in the branch's order: the same `PutResponse`,
+`GetResponse` and `DeleteResponse` the top-level operations return
+(narrow with `isinstance`), or a nested `TxnResponse` on the place of a
+nested transaction — its own `header` is zeroed, etcd sends headers only
+for the top level.
+
+A compare is `Compare.value`/`version`/`create_revision`/`mod_revision`/
+`lease` with an `op` of `"EQUAL"`, `"NOT_EQUAL"`, `"GREATER"`,
+`"LESS"`. An optional `range_end` applies it to every key of
+`[key, range_end)` — the comparison holds only when it holds for each of
+them, and `b"\x00"` means all keys from the key. A `value` compare on a
+missing key is false whatever the operation asks for; the numeric
+targets compare against zero, so `Compare.version(key, "EQUAL", 0)`
+means "the key does not exist":
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import Compare, TxnOp
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        # Create the key only if it does not exist yet.
+        created = await client.kv.txn(
+            compare=[Compare.version(b"lock/owner", "EQUAL", 0)],
+            success=[TxnOp.put(b"lock/owner", b"me")],
+        )
+        print(created.succeeded)  # True on the first call, False after
+
+
+asyncio.run(main())
+```
+
+Reads inside a branch see the writes made earlier in the same branch; a
+read with an explicit `revision` does not — it reads the store as of
+that revision, before the transaction. Nesting is `TxnOp.txn(...)`, at
+most 32 levels deep (deeper raises `EtcdInvalidArgument` where the
+operation is built: etcd would apply more, but the answer could not be
+decoded back). When one operation of the executed branch cannot run — a
+`put` with `ignore_value` on a missing key, an unknown lease — etcd
+rejects the whole transaction and nothing is applied; the call raises
+`EtcdRequestError` with the gRPC `code`. The same code reports etcd's
+own limits: more than 128 operations (the server default) or a request
+over 1.5 MB.
+
+The synchronous client has the same `kv.txn` with the same arguments.
+
 ### Watching changes
 
 `watch` follows a key, a range or a prefix. The call returns only after
@@ -320,12 +413,14 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 - KV: `put` with `lease`/`prev_kv`/`ignore_value`/`ignore_lease`, point
   `get` with `revision`/`serializable`, ranged `get_range` with paging,
   sorting, response shapes and revision filters, `delete` (one key,
-  range or prefix, with `prev_kv`), and `compact` with `physical`.
+  range or prefix, with `prev_kv`), `compact` with `physical`, and
+  transactions: `txn` with compares over every key field, both branches,
+  nested transactions and the whole-branch atomicity.
 - Watch: a key, a range or a prefix, from a revision, with `prev_kv` and
   server-side filters; async and sync streams, confirmed creation,
   explicit resume after a break, compaction as a distinct error.
-- Transactions, lease, auth, cluster and maintenance APIs, and the
-  compatibility shims land step by step; see the changelog.
+- Lease, auth, cluster and maintenance APIs, and the compatibility shims
+  land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
 ## Development

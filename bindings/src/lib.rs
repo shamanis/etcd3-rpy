@@ -13,6 +13,7 @@ mod kv;
 mod runtime;
 #[cfg(debug_assertions)]
 mod test_hooks;
+mod txn;
 mod watch;
 
 use pyo3::prelude::*;
@@ -38,6 +39,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     client::register(m)?;
     kv::register(m)?;
+    txn::register(m)?;
     watch::register(m)?;
     #[cfg(debug_assertions)]
     test_hooks::register(py, m)?;
