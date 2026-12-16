@@ -14,6 +14,8 @@ __all__ = [
     "Kv",
     "PutResponse",
     "ResponseHeader",
+    "Watch",
+    "WatchStream",
     "configure",
     "version",
 ]
@@ -75,9 +77,16 @@ class AsyncWatch:
     r"""
     Watch operations of the async client.
     """
-    def watch(self, key: builtins.bytes) -> typing.Awaitable[AsyncWatchStream]:
+    def watch(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, start_revision: typing.Optional[builtins.int] = None, prev_kv: builtins.bool = False, no_put: builtins.bool = False, no_delete: builtins.bool = False) -> typing.Awaitable[AsyncWatchStream]:
         r"""
-        Start a watch on one key; resolves to a stream of events.
+        Start a watch, confirmed by etcd; resolves to a stream of events.
+        
+        The call returns only after etcd has confirmed the watcher: a
+        change made right after it is not missed. Options are keyword-only:
+        `range_end` (half-open `[key, range_end)`, the zero byte for all
+        keys from the key), `prefix`, `start_revision` (inclusive),
+        `prev_kv`, `no_put` and `no_delete`. When the connection breaks,
+        the stream raises `EtcdWatchInterrupted` with `resume_revision`.
         """
 
 @typing.final
@@ -85,6 +94,17 @@ class AsyncWatchStream:
     r"""
     The Python-facing watch stream of the async client.
     """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        The highest revision through which every matching change is already
+        received; may run ahead of what the consumer has processed.
+        """
+    @property
+    def resume_revision(self) -> builtins.int:
+        r"""
+        The revision to resume a fresh watch from: `revision` plus one.
+        """
     def aclose(self) -> typing.Awaitable[None]:
         r"""
         Stop the reader; later `__anext__` raises `StopAsyncIteration`.
@@ -104,6 +124,11 @@ class Client:
     def kv(self) -> Kv:
         r"""
         Key-value operations.
+        """
+    @property
+    def watch(self) -> Watch:
+        r"""
+        Watch operations.
         """
     @classmethod
     def connect(cls, endpoints: typing.Sequence[builtins.str]) -> Client:
@@ -211,6 +236,49 @@ class ResponseHeader:
     def raft_term(self) -> builtins.int: ...
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Watch:
+    r"""
+    Watch operations of the synchronous client.
+    """
+    def watch(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, start_revision: typing.Optional[builtins.int] = None, prev_kv: builtins.bool = False, no_put: builtins.bool = False, no_delete: builtins.bool = False) -> WatchStream:
+        r"""
+        Start a watch, confirmed by etcd; returns a blocking stream of
+        events with the same options as the async watch.
+        """
+
+@typing.final
+class WatchStream:
+    r"""
+    The Python-facing watch stream of the synchronous client.
+    """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        The highest revision through which every matching change is already
+        received; may run ahead of what the consumer has processed.
+        """
+    @property
+    def resume_revision(self) -> builtins.int:
+        r"""
+        The revision to resume a fresh watch from: `revision` plus one.
+        """
+    def close(self) -> None:
+        r"""
+        Stop the reader; later `next()` raises `StopIteration`.
+        """
+    def __iter__(self) -> WatchStream: ...
+    def __next__(self) -> Event:
+        r"""
+        Wait for the next event with the GIL released; `StopIteration` at
+        the end, the same errors as the async stream otherwise.
+        """
+    def __enter__(self) -> WatchStream: ...
+    def __exit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> None:
+        r"""
+        Leaving the context closes the stream.
+        """
 
 def configure(worker_threads: typing.Optional[builtins.int] = None, max_blocking_threads: typing.Optional[builtins.int] = None) -> None:
     r"""

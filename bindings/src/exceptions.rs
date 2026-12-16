@@ -7,13 +7,16 @@
 //! core variant must not compile without a decision about its class.
 
 use etcd3_rpy_core::error::Error as CoreError;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 /// One mapped error: the class name in `etcd3_rpy.exceptions`, the status
-/// code name when the class is a status error, and the message.
+/// code name when the class is a status error, the revision attribute when
+/// the class is a watch outcome, and the message.
 pub(crate) struct Mapped {
     pub(crate) class: &'static str,
     pub(crate) code: Option<&'static str>,
+    pub(crate) revision: Option<i64>,
     pub(crate) message: String,
 }
 
@@ -23,26 +26,31 @@ pub(crate) fn mapping(err: &CoreError) -> Mapped {
         CoreError::InvalidArgument(message) => Mapped {
             class: "EtcdInvalidArgument",
             code: None,
+            revision: None,
             message: message.clone(),
         },
         CoreError::Unavailable(message) => Mapped {
             class: "EtcdUnavailable",
             code: None,
+            revision: None,
             message: message.clone(),
         },
         CoreError::AuthFailed { code, message } => Mapped {
             class: "EtcdAuthFailed",
             code: Some(code.name()),
+            revision: None,
             message: message.clone(),
         },
         CoreError::RequestRejected { code, message } => Mapped {
             class: "EtcdRequestError",
             code: Some(code.name()),
+            revision: None,
             message: message.clone(),
         },
         CoreError::ServerFailed { code, message } => Mapped {
             class: "EtcdServerError",
             code: Some(code.name()),
+            revision: None,
             message: message.clone(),
         },
         // One Python class for the library's own state; the message tells a
@@ -50,17 +58,46 @@ pub(crate) fn mapping(err: &CoreError) -> Mapped {
         CoreError::ForkedProcess => Mapped {
             class: "EtcdRuntimeError",
             code: None,
+            revision: None,
             message: err.to_string(),
         },
         CoreError::ClientClosed => Mapped {
             class: "EtcdRuntimeError",
             code: None,
+            revision: None,
             message: err.to_string(),
         },
         CoreError::Internal(message) => Mapped {
             class: "EtcdRuntimeError",
             code: None,
+            revision: None,
             message: format!("internal error: {message}"),
+        },
+        // The watch outcomes carry their data as typed attributes: the
+        // revision to resume from, the compaction floor, the reason text.
+        CoreError::WatchInterrupted {
+            resume_revision,
+            message,
+        } => Mapped {
+            class: "EtcdWatchInterrupted",
+            code: None,
+            revision: Some(*resume_revision),
+            message: message.clone(),
+        },
+        CoreError::WatchCompacted {
+            compact_revision,
+            reason,
+        } => Mapped {
+            class: "EtcdCompacted",
+            code: None,
+            revision: Some(*compact_revision),
+            message: reason.clone(),
+        },
+        CoreError::WatchCancelled { reason } => Mapped {
+            class: "EtcdWatchCancelled",
+            code: None,
+            revision: None,
+            message: reason.clone(),
         },
     }
 }
@@ -77,9 +114,19 @@ pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
         Ok(class) => class,
         Err(attr_error) => return attr_error,
     };
-    let built = match mapped.code {
-        Some(code) => class.call1((code, mapped.message)),
-        None => class.call1((mapped.message,)),
+    let built = match (mapped.code, mapped.revision) {
+        (Some(code), None) => class.call1((code, mapped.message)),
+        (None, Some(revision)) => class.call1((revision, mapped.message)),
+        (None, None) => class.call1((mapped.message,)),
+        (Some(_), Some(_)) => {
+            // No class takes both a status code and a revision today; the
+            // mapping table keeps them apart.
+            return PyRuntimeError::new_err(format!(
+                "internal error: the exception class {} cannot take both a status code \
+                 and a revision",
+                mapped.class
+            ));
+        }
     };
     match built {
         Ok(instance) => PyErr::from_value(instance),
@@ -126,16 +173,18 @@ mod tests {
 
     #[test]
     fn every_core_variant_maps_to_its_class() {
-        // (core error, Python class name, status code name)
-        let table: [(CoreError, &str, Option<&str>); 8] = [
+        // (core error, Python class name, status code name, revision)
+        let table: [(CoreError, &str, Option<&str>, Option<i64>); 11] = [
             (
                 CoreError::InvalidArgument("bad".into()),
                 "EtcdInvalidArgument",
+                None,
                 None,
             ),
             (
                 CoreError::Unavailable("down".into()),
                 "EtcdUnavailable",
+                None,
                 None,
             ),
             (
@@ -145,6 +194,7 @@ mod tests {
                 },
                 "EtcdAuthFailed",
                 Some("UNAUTHENTICATED"),
+                None,
             ),
             (
                 CoreError::RequestRejected {
@@ -153,6 +203,7 @@ mod tests {
                 },
                 "EtcdRequestError",
                 Some("OUT_OF_RANGE"),
+                None,
             ),
             (
                 CoreError::ServerFailed {
@@ -161,15 +212,48 @@ mod tests {
                 },
                 "EtcdServerError",
                 Some("INTERNAL"),
+                None,
             ),
-            (CoreError::ForkedProcess, "EtcdRuntimeError", None),
-            (CoreError::ClientClosed, "EtcdRuntimeError", None),
-            (CoreError::Internal("boom".into()), "EtcdRuntimeError", None),
+            (CoreError::ForkedProcess, "EtcdRuntimeError", None, None),
+            (CoreError::ClientClosed, "EtcdRuntimeError", None, None),
+            (
+                CoreError::Internal("boom".into()),
+                "EtcdRuntimeError",
+                None,
+                None,
+            ),
+            (
+                CoreError::WatchInterrupted {
+                    resume_revision: 41,
+                    message: "gone".into(),
+                },
+                "EtcdWatchInterrupted",
+                None,
+                Some(41),
+            ),
+            (
+                CoreError::WatchCompacted {
+                    compact_revision: 30,
+                    reason: "compacted".into(),
+                },
+                "EtcdCompacted",
+                None,
+                Some(30),
+            ),
+            (
+                CoreError::WatchCancelled {
+                    reason: "cancelled".into(),
+                },
+                "EtcdWatchCancelled",
+                None,
+                None,
+            ),
         ];
-        for (err, class, code) in table {
+        for (err, class, code, revision) in table {
             let mapped = mapping(&err);
             assert_eq!(mapped.class, class, "case {class}");
             assert_eq!(mapped.code, code, "case {class}");
+            assert_eq!(mapped.revision, revision, "case {class}");
             assert!(!mapped.message.is_empty(), "case {class}");
         }
     }

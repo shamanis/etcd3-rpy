@@ -51,12 +51,108 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 ### What is in the package
 
 - `AsyncClient` / `Client` — the two clients; `client.kv` holds `put(key,
-  value)` and `get(key)`; `client.watch.watch(key)` streams events
+  value)` and `get(key)`; `client.watch.watch(key, ...)` streams events
+  for a key, a range or a prefix, async and sync
 - `KeyValue`, `PutResponse`, `ResponseHeader`, `Event` — the data model
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
 
 Keys and values are raw `bytes`, exactly as etcd stores them.
+
+### Watching changes
+
+`watch` follows a key, a range or a prefix. The call returns only after
+etcd has confirmed the watcher, so a change made right after it is not
+missed; failures of the creation — etcd unreachable, the requested
+history already compacted — are raised by the call or by the first read
+of the stream.
+
+```python
+import asyncio
+
+import etcd3_rpy
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        stream = await client.watch.watch(b"config/", prefix=True, prev_kv=True)
+        async with stream:
+            await client.kv.put(b"config/answer", b"42")
+            event = await stream.__anext__()
+            print(event.type, event.kv.key, event.kv.value)
+
+
+asyncio.run(main())
+```
+
+Options are keyword-only: `range_end` (the half-open range
+`[key, range_end)`, the zero byte `b"\x00"` for all keys from the key),
+`prefix`, `start_revision` (inclusive), `prev_kv`, `no_put` and
+`no_delete`.
+
+**Resuming after a break.** The library never reconnects on its own: a
+break ends the stream with `EtcdWatchInterrupted` carrying
+`resume_revision`, and a fresh watch from that revision delivers
+everything after the last delivered change — without gaps or duplicates.
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import EtcdCompacted, EtcdWatchInterrupted
+
+
+async def follow(client, key, handler):
+    revision = 0
+    while True:
+        try:
+            stream = await client.watch.watch(key, start_revision=revision or None)
+            async with stream:
+                async for event in stream:
+                    await handler(event)
+                    if event.kv is not None:
+                        revision = event.kv.mod_revision + 1
+        except EtcdWatchInterrupted as exc:
+            # The connection broke: continue right after what was received.
+            revision = exc.resume_revision
+        except EtcdCompacted as exc:
+            # The history is gone: re-read the current state and continue
+            # from the revision that re-read reports.
+            revision = await resync(client, key, exc.compact_revision)
+
+
+# follow(client, key, handler) keeps running until cancelled; resync() is
+# your own re-read of the state, returning the revision to continue from.
+```
+
+`EtcdCompacted` is a subclass of `EtcdWatchCancelled`: an
+`except EtcdWatchCancelled` handler catches both, and the compaction
+case stays distinguishable by class and by `compact_revision`.
+
+The synchronous client streams with the same options: iteration blocks
+with the GIL released, `close()` (or the `with` block) stops it, and the
+errors are the same.
+
+```python
+import threading
+
+import etcd3_rpy
+
+with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
+    with client.watch.watch(b"config/", prefix=True) as stream:
+        # Produce a change from anywhere - here, a helper thread:
+        threading.Thread(
+            target=lambda: client.kv.put(b"config/answer", b"42"), daemon=True
+        ).start()
+        for event in stream:
+            print(event.type, event.kv.key, event.kv.value)
+            break  # a real handler keeps iterating
+```
+
+`stream.revision` and `stream.resume_revision` report how far the stream
+has received changes; `revision` can run ahead of what your code has
+processed, so for checkpoints use the `mod_revision` of the handled
+event.
 
 ### Errors
 
@@ -66,9 +162,12 @@ library can raise. Branch by class, and by `code` for the status errors:
 | Exception | Base classes | When |
 | --- | --- | --- |
 | `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network |
+| `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
 | `EtcdAuthFailed` | `EtcdStatusError` | credentials rejected, permission denied |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
 | `EtcdServerError` | `EtcdStatusError` | etcd failed on its own side |
+| `EtcdWatchCancelled` | `EtcdError` | etcd cancelled the watcher; `reason` carries its text |
+| `EtcdCompacted` | `EtcdWatchCancelled` | the watched history is compacted; `compact_revision` is the minimum kept revision |
 | `EtcdInvalidArgument` | `EtcdError`, `ValueError` | a bad argument was passed to the call |
 | `EtcdRuntimeError` | `EtcdError`, `RuntimeError` | the library's own state: forked child, closed client |
 | `RustPanic` | `Exception` | a bug in the library: please report it |
@@ -86,7 +185,10 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 
 ## Status
 
-- KV: `put` and point `get`; watch: one key per stream.
+- KV: `put` and point `get`.
+- Watch: a key, a range or a prefix, from a revision, with `prev_kv` and
+  server-side filters; async and sync streams, confirmed creation,
+  explicit resume after a break, compaction as a distinct error.
 - Ranged reads, transactions, lease, auth, cluster and maintenance APIs,
   and the compatibility shims land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
