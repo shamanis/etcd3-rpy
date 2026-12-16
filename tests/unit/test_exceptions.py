@@ -6,6 +6,7 @@ from etcd3_rpy.exceptions import (
     EtcdAuthFailed,
     EtcdError,
     EtcdInvalidArgument,
+    EtcdLeaseExpired,
     EtcdRequestError,
     EtcdRuntimeError,
     EtcdServerError,
@@ -20,6 +21,7 @@ def test_every_class_derives_from_etcd_error() -> None:
         EtcdStatusError,
         EtcdAuthFailed,
         EtcdRequestError,
+        EtcdLeaseExpired,
         EtcdServerError,
         EtcdInvalidArgument,
         EtcdRuntimeError,
@@ -61,12 +63,24 @@ def test_non_status_errors_take_a_message() -> None:
     assert "fork" in str(EtcdRuntimeError("cannot be used in a forked child"))
 
 
+def test_a_gone_lease_is_a_request_error_with_not_found() -> None:
+    # Subclass: handlers of status errors keep catching it...
+    assert issubclass(EtcdLeaseExpired, EtcdRequestError)
+    # ...but it is not a network failure.
+    assert not issubclass(EtcdLeaseExpired, EtcdUnavailable)
+    err = EtcdLeaseExpired("NOT_FOUND", "etcdserver: requested lease not found")
+    assert err.code == "NOT_FOUND"
+    assert "lease" in err.message
+
+
 def test_categories_are_caught_separately() -> None:
     # Each error is caught by exactly one handler: an auth handler does not
-    # swallow a network error and vice versa.
+    # swallow a network error and vice versa. `EtcdLeaseExpired` is a
+    # request error — caught there, not by the network handler.
     errors = [
         EtcdUnavailable("down"),
         EtcdRequestError("INVALID_ARGUMENT", "x"),
+        EtcdLeaseExpired("NOT_FOUND", "lease not found"),
         EtcdAuthFailed("UNAUTHENTICATED", "y"),
         EtcdInvalidArgument("bad"),
         EtcdRuntimeError("state"),
@@ -85,4 +99,11 @@ def test_categories_are_caught_separately() -> None:
             caught.append("runtime")
         except EtcdRequestError:
             caught.append("request")
-    assert caught == ["unavailable", "request", "auth", "argument", "runtime"]
+    assert caught == [
+        "unavailable",
+        "request",
+        "request",
+        "auth",
+        "argument",
+        "runtime",
+    ]

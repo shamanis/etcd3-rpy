@@ -172,6 +172,84 @@ impl From<etcd_client::TxnResponse> for TxnResponse {
     }
 }
 
+/// The response to a lease grant: the identifier to attach keys with, and
+/// the TTL etcd chose — never below its configured minimum, so it may
+/// exceed the requested one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseGrantResponse {
+    pub id: i64,
+    pub ttl: i64,
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::LeaseGrantResponse> for LeaseGrantResponse {
+    fn from(resp: etcd_client::LeaseGrantResponse) -> Self {
+        Self {
+            id: resp.id(),
+            ttl: resp.ttl(),
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
+/// The response to a lease revoke: the attached keys are already deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseRevokeResponse {
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::LeaseRevokeResponse> for LeaseRevokeResponse {
+    fn from(resp: etcd_client::LeaseRevokeResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
+/// The state of a lease: the remaining TTL in seconds, the TTL it was
+/// granted with, and — when the caller asked — the keys attached to it.
+/// A remaining TTL of `-1` (the lease is gone) the client turns into
+/// `None`; the model passes it through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseTimeToLiveResponse {
+    pub id: i64,
+    pub ttl: i64,
+    pub granted_ttl: i64,
+    pub keys: Vec<Vec<u8>>,
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::LeaseTimeToLiveResponse> for LeaseTimeToLiveResponse {
+    fn from(resp: etcd_client::LeaseTimeToLiveResponse) -> Self {
+        Self {
+            id: resp.id(),
+            ttl: resp.ttl(),
+            granted_ttl: resp.granted_ttl(),
+            keys: resp.keys().to_vec(),
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
+/// One answer of the keep-alive exchange: the lease was renewed, the
+/// remaining TTL is back at the granted value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseKeepAliveResponse {
+    pub id: i64,
+    pub ttl: i64,
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::LeaseKeepAliveResponse> for LeaseKeepAliveResponse {
+    fn from(resp: etcd_client::LeaseKeepAliveResponse) -> Self {
+        Self {
+            id: resp.id(),
+            ttl: resp.ttl(),
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
 /// The kind of a watch event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
@@ -221,11 +299,13 @@ impl From<&etcd_client::Event> for Event {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompactionResponse, DeleteResponse, Event, EventType, GetResponse, KeyValue, PutResponse,
-        ResponseHeader, TxnOpResponse, TxnResponse,
+        CompactionResponse, DeleteResponse, Event, EventType, GetResponse, KeyValue,
+        LeaseGrantResponse, LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse,
+        PutResponse, ResponseHeader, TxnOpResponse, TxnResponse,
     };
     use etcd_client::proto::{
-        PbCompactionResponse, PbDeleteResponse, PbEvent, PbKeyValue, PbPutResponse,
+        PbCompactionResponse, PbDeleteResponse, PbEvent, PbKeyValue, PbLeaseGrantResponse,
+        PbLeaseKeepAliveResponse, PbLeaseRevokeResponse, PbLeaseTimeToLiveResponse, PbPutResponse,
         PbRangeResponse, PbResponseHeader, PbResponseOp, PbTxnOpResponse, PbTxnResponse,
     };
 
@@ -438,6 +518,75 @@ mod tests {
         assert_eq!(txn.header, ResponseHeader::default());
         assert!(!txn.succeeded);
         assert!(txn.responses.is_empty());
+    }
+
+    #[test]
+    fn lease_responses_copy_every_field() {
+        let header = PbResponseHeader {
+            revision: 9,
+            ..Default::default()
+        };
+        let grant =
+            LeaseGrantResponse::from(etcd_client::LeaseGrantResponse(PbLeaseGrantResponse {
+                header: Some(header),
+                id: 7587899612803033890,
+                ttl: 60,
+                error: String::new(),
+            }));
+        assert_eq!(grant.id, 7587899612803033890);
+        assert_eq!(grant.ttl, 60);
+        assert_eq!(grant.header.revision, 9);
+
+        let revoke =
+            LeaseRevokeResponse::from(etcd_client::LeaseRevokeResponse(PbLeaseRevokeResponse {
+                header: Some(header),
+            }));
+        assert_eq!(revoke.header.revision, 9);
+
+        let ttl = LeaseTimeToLiveResponse::from(etcd_client::LeaseTimeToLiveResponse(
+            PbLeaseTimeToLiveResponse {
+                header: Some(header),
+                id: 7587899612803033890,
+                ttl: 57,
+                granted_ttl: 60,
+                keys: vec![b"k/b2".to_vec(), b"k/b5".to_vec()],
+            },
+        ));
+        assert_eq!(ttl.ttl, 57);
+        assert_eq!(ttl.granted_ttl, 60);
+        assert_eq!(ttl.keys, vec![b"k/b2".to_vec(), b"k/b5".to_vec()]);
+
+        let renewal = LeaseKeepAliveResponse::from(etcd_client::LeaseKeepAliveResponse(
+            PbLeaseKeepAliveResponse {
+                header: Some(header),
+                id: 7587899612803033890,
+                ttl: 60,
+            },
+        ));
+        assert_eq!(renewal.ttl, 60);
+        assert_eq!(renewal.header.revision, 9);
+    }
+
+    #[test]
+    fn lease_responses_default_to_zero_without_a_header() {
+        let grant = LeaseGrantResponse::from(etcd_client::LeaseGrantResponse(
+            PbLeaseGrantResponse::default(),
+        ));
+        assert_eq!(grant.id, 0);
+        assert_eq!(grant.ttl, 0);
+        assert_eq!(grant.header, ResponseHeader::default());
+
+        // A gone lease: the remaining TTL passes through as -1; turning it
+        // into `None` is the client's decision.
+        let ttl = LeaseTimeToLiveResponse::from(etcd_client::LeaseTimeToLiveResponse(
+            PbLeaseTimeToLiveResponse {
+                id: 123456789098,
+                ttl: -1,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(ttl.ttl, -1);
+        assert!(ttl.keys.is_empty());
     }
 
     #[test]

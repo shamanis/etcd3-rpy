@@ -1,9 +1,12 @@
 //! Criterion benches for the hot conversion paths: a key-value pair, a
-//! watch event, a ranged-read answer and a transaction answer crossing
-//! from the client crate into the library model.
+//! watch event, a ranged-read answer, a transaction answer and the lease
+//! answers crossing from the client crate into the library model.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use etcd3_rpy_core::model::{Event, GetResponse, KeyValue, TxnResponse};
+use etcd3_rpy_core::model::{
+    Event, GetResponse, KeyValue, LeaseGrantResponse, LeaseKeepAliveResponse,
+    LeaseTimeToLiveResponse, TxnResponse,
+};
 
 fn sample_kv() -> etcd_client::KeyValue {
     etcd_client::KeyValue(etcd_client::proto::PbKeyValue {
@@ -125,10 +128,65 @@ fn sample_txn_response() -> etcd_client::TxnResponse {
     })
 }
 
+/// A time-to-live answer carrying 100 attached keys, the shape a lease
+/// over a large set of members produces.
+fn sample_lease_time_to_live() -> etcd_client::LeaseTimeToLiveResponse {
+    let keys: Vec<Vec<u8>> = (0..100)
+        .map(|index| format!("members/etcd3-rpy/{index}").into_bytes())
+        .collect();
+    etcd_client::LeaseTimeToLiveResponse(etcd_client::proto::PbLeaseTimeToLiveResponse {
+        header: Some(etcd_client::proto::PbResponseHeader {
+            cluster_id: 1,
+            member_id: 2,
+            revision: 3,
+            raft_term: 4,
+        }),
+        id: 7587899612803033890,
+        ttl: 57,
+        granted_ttl: 60,
+        keys,
+    })
+}
+
 fn bench_kv_conversion(c: &mut Criterion) {
     let wrapper = sample_kv();
     c.bench_function("kv_conversion/from_reference", |b| {
         b.iter(|| KeyValue::from(&wrapper))
+    });
+}
+
+fn bench_lease_conversions(c: &mut Criterion) {
+    let grant = etcd_client::LeaseGrantResponse(etcd_client::proto::PbLeaseGrantResponse {
+        header: Some(etcd_client::proto::PbResponseHeader {
+            cluster_id: 1,
+            member_id: 2,
+            revision: 3,
+            raft_term: 4,
+        }),
+        id: 7587899612803033890,
+        ttl: 60,
+        error: String::new(),
+    });
+    let ttl = sample_lease_time_to_live();
+    let renewal =
+        etcd_client::LeaseKeepAliveResponse(etcd_client::proto::PbLeaseKeepAliveResponse {
+            header: Some(etcd_client::proto::PbResponseHeader {
+                cluster_id: 1,
+                member_id: 2,
+                revision: 3,
+                raft_term: 4,
+            }),
+            id: 7587899612803033890,
+            ttl: 60,
+        });
+    c.bench_function("lease_conversion/grant", |b| {
+        b.iter(|| LeaseGrantResponse::from(grant.clone()))
+    });
+    c.bench_function("lease_conversion/time_to_live_100_keys", |b| {
+        b.iter(|| LeaseTimeToLiveResponse::from(ttl.clone()))
+    });
+    c.bench_function("lease_conversion/keep_alive", |b| {
+        b.iter(|| LeaseKeepAliveResponse::from(renewal.clone()))
     });
 }
 
@@ -158,6 +216,7 @@ criterion_group!(
     bench_kv_conversion,
     bench_event_conversion,
     bench_get_response_conversion,
-    bench_txn_response_conversion
+    bench_txn_response_conversion,
+    bench_lease_conversions
 );
 criterion_main!(benches);

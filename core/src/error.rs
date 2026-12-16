@@ -112,6 +112,13 @@ pub enum Error {
     #[error("request rejected: [{code}] {message}")]
     RequestRejected { code: Code, message: String },
 
+    /// The lease is gone: it expired or was revoked, and etcd refused the
+    /// request because of it. Kept apart from the other `NOT_FOUND`
+    /// rejections: the holder of a lease must react to losing it (stop),
+    /// while other refusals mean "fix the request".
+    #[error("lease expired: {message}")]
+    LeaseExpired { message: String },
+
     /// etcd failed on its own side while handling the request.
     #[error("etcd server error: [{code}] {message}")]
     ServerFailed { code: Code, message: String },
@@ -171,6 +178,7 @@ impl Error {
             Code::InvalidArgument | Code::FailedPrecondition if is_auth_message(&message) => {
                 Error::AuthFailed { code, message }
             }
+            Code::NotFound if is_lease_message(&message) => Error::LeaseExpired { message },
             Code::InvalidArgument
             | Code::OutOfRange
             | Code::NotFound
@@ -249,6 +257,16 @@ fn is_auth_message(message: &str) -> bool {
         .any(|prefix| message.starts_with(prefix))
 }
 
+/// etcd names a missing lease with this full message (`ErrGRPCLeaseNotFound`
+/// on the server, unchanged since 3.0); keep-alive reports a missing lease
+/// with the same words without the server prefix.
+const LEASE_MESSAGE_PREFIX: &str = "etcdserver: requested lease not found";
+const LEASE_KEEP_ALIVE_GONE: &str = "lease not found";
+
+fn is_lease_message(message: &str) -> bool {
+    message.starts_with(LEASE_MESSAGE_PREFIX)
+}
+
 /// Exhaustive on purpose: a new variant of the client crate must not
 /// compile without a decision about its user-visible class.
 impl From<etcd_client::Error> for Error {
@@ -275,7 +293,14 @@ impl From<etcd_client::Error> for Error {
                 Error::InvalidArgument(format!("a key or value is not valid utf-8: {err}"))
             }
             etcd_client::Error::LeaseKeepAliveError(message) => {
-                Error::Unavailable(format!("lease keep-alive stream closed: {message}"))
+                // The crate reports a missing lease through this variant with
+                // the words "lease not found" — the same loss of a lease as
+                // a `NOT_FOUND` status, not a dead etcd.
+                if message.starts_with(LEASE_KEEP_ALIVE_GONE) {
+                    Error::LeaseExpired { message }
+                } else {
+                    Error::Unavailable(format!("lease keep-alive stream closed: {message}"))
+                }
             }
             etcd_client::Error::ElectError(message) => {
                 Error::Unavailable(format!("election stream closed: {message}"))
@@ -311,6 +336,7 @@ mod tests {
                 Error::Unavailable(_) => "unavailable",
                 Error::AuthFailed { .. } => "auth",
                 Error::RequestRejected { .. } => "request",
+                Error::LeaseExpired { .. } => "lease_expired",
                 Error::ServerFailed { .. } => "server",
                 Error::WatchInterrupted { .. } => "watch_interrupted",
                 Error::WatchCompacted { .. } => "watch_compacted",
@@ -428,6 +454,31 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_lease_is_its_own_class() {
+        // etcd refuses put/revoke for a missing lease with that exact text
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::NotFound,
+            "etcdserver: requested lease not found",
+        ));
+        assert!(matches!(err, Error::LeaseExpired { .. }));
+        // other NOT_FOUND reasons stay ordinary rejections
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::NotFound,
+            "etcdserver: key not found",
+        ));
+        assert!(matches!(err, Error::RequestRejected { .. }));
+        // the crate reports a missing lease at keep-alive with its own text
+        let err: Error = CrateError::LeaseKeepAliveError("lease not found".into()).into();
+        match err {
+            Error::LeaseExpired { message } => assert_eq!(message, "lease not found"),
+            other => panic!("unexpected classification: {other:?}"),
+        }
+        // any other keep-alive failure is still a dead connection
+        let err: Error = CrateError::LeaseKeepAliveError("stream reset".into()).into();
+        assert!(matches!(err, Error::Unavailable(_)));
+    }
+
+    #[test]
     fn library_state_errors_form_the_runtime_class() {
         assert_eq!(Error::ForkedProcess.kind(), "runtime");
         assert_eq!(Error::ClientClosed.kind(), "runtime");
@@ -436,7 +487,7 @@ mod tests {
     #[test]
     fn is_disconnect_matches_the_transport_shapes() {
         // (error, is a disconnect?)
-        let table: [(Error, bool); 10] = [
+        let table: [(Error, bool); 11] = [
             // The transport class is always a disconnect.
             (Error::Unavailable("tcp connect error".into()), true),
             // tonic reports the h2 read failure as UNKNOWN with that text.
@@ -489,6 +540,13 @@ mod tests {
                 Error::RequestRejected {
                     code: Code::OutOfRange,
                     message: "Received message larger than max".into(),
+                },
+                false,
+            ),
+            // A gone lease is not a disconnect: etcd answered.
+            (
+                Error::LeaseExpired {
+                    message: "x".into(),
                 },
                 false,
             ),

@@ -10,6 +10,7 @@ mod client;
 mod convert;
 mod exceptions;
 mod kv;
+mod lease;
 mod runtime;
 #[cfg(debug_assertions)]
 mod test_hooks;
@@ -39,6 +40,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     client::register(m)?;
     kv::register(m)?;
+    lease::register(m)?;
     txn::register(m)?;
     watch::register(m)?;
     #[cfg(debug_assertions)]

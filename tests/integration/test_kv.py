@@ -14,6 +14,7 @@ from etcd3_rpy import (
     AsyncClient,
     Client,
     EtcdInvalidArgument,
+    EtcdLeaseExpired,
     EtcdRequestError,
     EtcdRuntimeError,
     EtcdUnavailable,
@@ -32,8 +33,8 @@ def a_prefix() -> bytes:
 
 
 def grant_lease(etcd_url: str, ttl: int = 120) -> int:
-    """Grant a lease through the etcd JSON gateway; the KV sub-API has no
-    lease operations of its own yet (they land with the Lease change)."""
+    """Grant a lease through the etcd JSON gateway; the KV tests need only
+    its identifier."""
     body = json.dumps({"TTL": ttl}).encode()
     request = urllib.request.Request(
         f"{etcd_url}/v3/lease/grant",
@@ -269,11 +270,12 @@ def test_put_lease_binds_the_key(etcd_url: str) -> None:
             assert pair is not None
             assert pair.lease == 0
 
-            # A lease that does not exist is etcd's refusal, and the key
-            # is not written.
+            # A lease that does not exist is the loss of a lease, and the
+            # key is not written.
             missing = a_key()
-            with pytest.raises(EtcdRequestError) as excinfo:
+            with pytest.raises(EtcdLeaseExpired) as excinfo:
                 await client.kv.put(missing, b"v", lease=1234567890123456789)
+            assert isinstance(excinfo.value, EtcdRequestError)
             assert excinfo.value.code == "NOT_FOUND"
             assert await client.kv.get(missing) is None
 

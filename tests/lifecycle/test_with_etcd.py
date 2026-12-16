@@ -74,3 +74,7 @@ def test_l08c_fresh_sync_client_works_in_the_child(clean_run, etcd_env) -> None:
 
 def test_l12_exit_with_blocked_sync_next(clean_run, etcd_env) -> None:
     clean_run("l12_sync_watch_exit.py")
+
+
+def test_l13_exit_with_live_keep_alive(clean_run, etcd_env) -> None:
+    clean_run("l13_exit_with_keep_alive.py")

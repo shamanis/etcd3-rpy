@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Leases on both clients: `client.lease.grant(ttl, *, lease_id=0)`
+  returns the identifier etcd chose (its `ttl` is never below the server
+  minimum), `revoke(id)` deletes every attached key, `time_to_live(id,
+  *, keys=False)` answers the remaining and granted TTL with the
+  attached keys — or `None` when the lease is gone — and `leases()`
+  lists the identifiers alive on etcd. `refresh(id)` renews once.
+  `keep_alive(id, *, interval=None)` returns a renewal stream after etcd
+  confirmed a renewal; a Rust task renews every `interval` seconds (a
+  third of the TTL by default) without touching Python, on both clients.
+  The stream is stopped by `aclose()`/`close()`, a context manager or
+  dropping the last reference; a lost lease ends it with
+  `EtcdLeaseExpired`, a lost connection with `EtcdUnavailable` — the
+  library never resumes on its own.
+- `EtcdLeaseExpired`, a subclass of `EtcdRequestError` with the code
+  `NOT_FOUND`, raised wherever etcd reports the lease as gone: `put`,
+  transaction operations and `revoke` with a missing lease, and the
+  outcome of `refresh` and `keep_alive`.
 - Transactions on both clients: `kv.txn(*, compare=(), success=(),
   failure=())` applies one branch atomically, chosen by the conjunction
   of its compares. `Compare.value`/`version`/`create_revision`/

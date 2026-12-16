@@ -40,7 +40,7 @@ def _members(cls: type) -> set[str]:
 
 def test_clients_expose_the_same_public_methods() -> None:
     assert _public_names(etcd3_rpy.Client) == _public_names(etcd3_rpy.AsyncClient)
-    assert _public_names(etcd3_rpy.Client) == {"connect", "close", "kv", "watch"}
+    assert _public_names(etcd3_rpy.Client) == {"connect", "close", "kv", "watch", "lease"}
 
 
 def test_clients_expose_their_protocol_dunders() -> None:
@@ -56,6 +56,45 @@ def test_clients_expose_their_protocol_dunders() -> None:
 def test_watch_subapis_expose_the_same_methods() -> None:
     assert _public_names(etcd3_rpy.Watch) == _public_names(etcd3_rpy.AsyncWatch)
     assert _public_names(etcd3_rpy.Watch) == {"watch"}
+
+
+LEASE_POSITIONAL = {
+    "grant": ["ttl"],
+    "revoke": ["id"],
+    "time_to_live": ["id"],
+    "leases": [],
+    "refresh": ["id"],
+    "keep_alive": ["id"],
+}
+
+
+def test_lease_subapis_expose_the_same_methods() -> None:
+    assert _public_names(etcd3_rpy.Lease) == _public_names(etcd3_rpy.AsyncLease)
+    assert _public_names(etcd3_rpy.Lease) == set(LEASE_POSITIONAL)
+
+
+def test_lease_operations_have_the_same_arguments() -> None:
+    for op in LEASE_POSITIONAL:
+        sync_params = list(inspect.signature(getattr(etcd3_rpy.Lease, op)).parameters)
+        async_params = list(inspect.signature(getattr(etcd3_rpy.AsyncLease, op)).parameters)
+        assert sync_params == async_params, (op, sync_params, async_params)
+        parameters = inspect.signature(getattr(etcd3_rpy.Lease, op)).parameters
+        names = list(parameters)
+        leads = LEASE_POSITIONAL[op]
+        # The bound method reports `self` first.
+        assert names[1 : 1 + len(leads)] == leads, (op, names)
+        for name in names[1 + len(leads) :]:
+            assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, (op, name)
+
+
+def test_keep_alive_streams_differ_only_in_the_protocol() -> None:
+    sync = _public_names(etcd3_rpy.KeepAliveStream)
+    async_ = _public_names(etcd3_rpy.AsyncKeepAliveStream)
+    assert sync == {"close", "id"}
+    assert async_ == {"aclose", "id"}
+    # The lease property and the closing operation are the same idea under
+    # the sync/async names; nothing else may differ.
+    assert sync - {"close"} == async_ - {"aclose"}
 
 
 def test_kv_subapis_expose_the_same_methods() -> None:
@@ -103,6 +142,15 @@ def test_streams_expose_their_protocol_dunders() -> None:
         "__aenter__",
         "__aexit__",
     } <= _members(etcd3_rpy.AsyncWatchStream)
+    assert {"__iter__", "__next__", "__enter__", "__exit__"} <= _members(
+        etcd3_rpy.KeepAliveStream
+    )
+    assert {
+        "__aiter__",
+        "__anext__",
+        "__aenter__",
+        "__aexit__",
+    } <= _members(etcd3_rpy.AsyncKeepAliveStream)
 
 
 def test_operations_have_the_same_arguments() -> None:

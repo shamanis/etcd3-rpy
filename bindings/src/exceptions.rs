@@ -47,6 +47,14 @@ pub(crate) fn mapping(err: &CoreError) -> Mapped {
             revision: None,
             message: message.clone(),
         },
+        // A gone lease: always the NOT_FOUND code on the Python side —
+        // `EtcdLeaseExpired` is a subclass of `EtcdRequestError`.
+        CoreError::LeaseExpired { message } => Mapped {
+            class: "EtcdLeaseExpired",
+            code: Some("NOT_FOUND"),
+            revision: None,
+            message: message.clone(),
+        },
         CoreError::ServerFailed { code, message } => Mapped {
             class: "EtcdServerError",
             code: Some(code.name()),
@@ -174,7 +182,7 @@ mod tests {
     #[test]
     fn every_core_variant_maps_to_its_class() {
         // (core error, Python class name, status code name, revision)
-        let table: [(CoreError, &str, Option<&str>, Option<i64>); 11] = [
+        let table: [(CoreError, &str, Option<&str>, Option<i64>); 12] = [
             (
                 CoreError::InvalidArgument("bad".into()),
                 "EtcdInvalidArgument",
@@ -203,6 +211,14 @@ mod tests {
                 },
                 "EtcdRequestError",
                 Some("OUT_OF_RANGE"),
+                None,
+            ),
+            (
+                CoreError::LeaseExpired {
+                    message: "lease not found".into(),
+                },
+                "EtcdLeaseExpired",
+                Some("NOT_FOUND"),
                 None,
             ),
             (

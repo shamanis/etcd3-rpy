@@ -9,6 +9,7 @@
 pub mod client;
 pub mod error;
 pub mod kv;
+pub mod lease;
 pub mod model;
 pub mod process;
 mod range;

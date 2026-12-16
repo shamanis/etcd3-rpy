@@ -14,15 +14,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use etcd_client;
 use etcd_client::Client as CrateClient;
 
+use std::time::Duration;
+
 use crate::error::Error;
 use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
+use crate::lease::{
+    grant_options, time_to_live_options, validate_grant_id, validate_interval, validate_lease_id,
+    validate_ttl,
+};
 use crate::model::{
-    CompactionResponse, DeleteResponse, GetResponse, KeyValue, PutResponse, TxnResponse,
+    CompactionResponse, DeleteResponse, GetResponse, KeyValue, LeaseGrantResponse,
+    LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse, PutResponse, TxnResponse,
 };
 use crate::process::ProcessGuard;
-use crate::stream::{CrateSource, EventStream, confirm};
+use crate::stream::{
+    CrateExchange, CrateSource, EventStream, KEEP_ALIVE_BUFFER_LIMIT, KeepAliveStream, confirm,
+};
 use crate::txn::Txn;
 use crate::watch::WatchOptions;
+
+/// The share of the granted TTL the default renewal schedule waits between
+/// renewals: two spare renewals before the lease expires, as clientv3 and
+/// the older Python clients do.
+const KEEP_ALIVE_INTERVAL_DIVISOR: f64 = 3.0;
+
+/// The clamp for a keep-alive interval: longer than any conceivable TTL
+/// and safely below the panicking range of a duration.
+const MAX_KEEP_ALIVE_INTERVAL: f64 = 100_000_000.0;
 
 /// A connection to etcd.
 pub struct Client {
@@ -208,6 +226,155 @@ impl Client {
         Ok(TxnResponse::from(response))
     }
 
+    /// Grant a lease that expires after `ttl` seconds without a renewal;
+    /// `lease_id` (0 lets etcd pick one) requests a concrete identifier.
+    /// The answer's TTL is what etcd chose — never below its configured
+    /// minimum, so it may exceed the requested value.
+    ///
+    /// # Errors
+    /// A TTL below 1 or a negative `lease_id` is an
+    /// [`Error::InvalidArgument`] raised before anything is sent; failures
+    /// of etcd map per the error module.
+    pub async fn grant(&self, ttl: i64, lease_id: i64) -> Result<LeaseGrantResponse, Error> {
+        self.check_usable()?;
+        validate_ttl(ttl)?;
+        validate_grant_id(lease_id)?;
+        let mut lease = self.lease_client()?;
+        let response = lease.grant(ttl, grant_options(lease_id)).await?;
+        Ok(LeaseGrantResponse::from(response))
+    }
+
+    /// Revoke the lease: every key attached to it is deleted. Revoking a
+    /// lease that is already gone is [`Error::LeaseExpired`].
+    ///
+    /// # Errors
+    /// A non-positive id is an [`Error::InvalidArgument`] raised before
+    /// anything is sent; failures of etcd map per the error module.
+    pub async fn revoke(&self, id: i64) -> Result<LeaseRevokeResponse, Error> {
+        self.check_usable()?;
+        validate_lease_id(id)?;
+        let mut lease = self.lease_client()?;
+        let response = lease.revoke(id).await?;
+        Ok(LeaseRevokeResponse::from(response))
+    }
+
+    /// Read the lease's remaining TTL in seconds, the TTL it was granted
+    /// with and — with `keys` — the keys attached to it. `None` when the
+    /// lease is gone (expired, revoked or never existed): etcd answers a
+    /// remaining TTL of `-1` with no error, and that is `None` here, like
+    /// a missing key at `get`.
+    ///
+    /// # Errors
+    /// A non-positive id is an [`Error::InvalidArgument`] raised before
+    /// anything is sent; failures of etcd map per the error module.
+    pub async fn time_to_live(
+        &self,
+        id: i64,
+        keys: bool,
+    ) -> Result<Option<LeaseTimeToLiveResponse>, Error> {
+        self.check_usable()?;
+        validate_lease_id(id)?;
+        let mut lease = self.lease_client()?;
+        let response = lease.time_to_live(id, time_to_live_options(keys)).await?;
+        let converted = LeaseTimeToLiveResponse::from(response);
+        if converted.ttl < 0 {
+            Ok(None)
+        } else {
+            Ok(Some(converted))
+        }
+    }
+
+    /// The identifiers of every lease alive on etcd, including the ones
+    /// other clients hold.
+    ///
+    /// # Errors
+    /// Failures of etcd map per the error module.
+    pub async fn leases(&self) -> Result<Vec<i64>, Error> {
+        self.check_usable()?;
+        let mut lease = self.lease_client()?;
+        let response = lease.leases().await?;
+        Ok(response.leases().iter().map(|status| status.id()).collect())
+    }
+
+    /// Renew the lease once: the remaining time is back at the granted
+    /// TTL. A gone lease is [`Error::LeaseExpired`].
+    ///
+    /// The crate discards the answer of its own opening renewal, so the
+    /// answer comes from a second one — two round trips, once.
+    ///
+    /// # Errors
+    /// A non-positive id is an [`Error::InvalidArgument`] raised before
+    /// anything is sent; failures of etcd map per the error module.
+    pub async fn refresh(&self, id: i64) -> Result<LeaseKeepAliveResponse, Error> {
+        let (_stream, response) = self.open_keep_alive(id, None).await?;
+        Ok(response)
+    }
+
+    /// Open a renewal stream for the lease: the call returns only after
+    /// etcd confirmed a renewal (a gone lease fails it with
+    /// [`Error::LeaseExpired`], an unreachable etcd with
+    /// [`Error::Unavailable`]). From then on a Rust task renews every
+    /// `interval` seconds — by default a third of the granted TTL —
+    /// without touching Python; the answers are buffered for the consumer.
+    /// The lease stops being renewed when the stream is closed or dropped;
+    /// a lost connection ends the stream with [`Error::Unavailable`] and
+    /// the library never resumes on its own.
+    ///
+    /// # Errors
+    /// A non-positive id or a non-positive, non-finite `interval` is an
+    /// [`Error::InvalidArgument`] raised before anything is sent; failures
+    /// of etcd map per the error module.
+    pub async fn keep_alive(
+        &self,
+        id: i64,
+        interval: Option<f64>,
+    ) -> Result<KeepAliveStream, Error> {
+        let (stream, _response) = self.open_keep_alive(id, interval).await?;
+        Ok(stream)
+    }
+
+    /// The shared opening of `refresh` and `keep_alive`: validate, open
+    /// the crate's exchange (its first renewal doubles as the
+    /// confirmation), renew once more for the answer the crate would have
+    /// discarded, and start the renewal loop. Returns the stream and that
+    /// second answer — the first confirmation the caller sees.
+    async fn open_keep_alive(
+        &self,
+        id: i64,
+        interval: Option<f64>,
+    ) -> Result<(KeepAliveStream, LeaseKeepAliveResponse), Error> {
+        self.check_usable()?;
+        validate_lease_id(id)?;
+        let period = match interval {
+            Some(value) => {
+                validate_interval(value)?;
+                Some(Duration::from_secs_f64(value.min(MAX_KEEP_ALIVE_INTERVAL)))
+            }
+            None => None,
+        };
+        let mut lease = self.lease_client()?;
+        let (mut keeper, mut stream) = lease.keep_alive(id).await?;
+        keeper.keep_alive().await?;
+        let response = stream.message().await?.ok_or_else(|| {
+            Error::Unavailable("the keep-alive stream closed without a renewal".to_string())
+        })?;
+        if response.ttl() <= 0 {
+            return Err(Error::LeaseExpired {
+                message: format!("etcd reports the lease {id} as gone"),
+            });
+        }
+        let ttl = response.ttl();
+        let period = period
+            .unwrap_or_else(|| Duration::from_secs_f64(ttl as f64 / KEEP_ALIVE_INTERVAL_DIVISOR));
+        let mut renewal = KeepAliveStream::new(id);
+        renewal.spawn(
+            CrateExchange { keeper, stream },
+            period,
+            KEEP_ALIVE_BUFFER_LIMIT,
+        );
+        Ok((renewal, LeaseKeepAliveResponse::from(response)))
+    }
+
     /// Start a watch, confirmed by etcd.
     ///
     /// The call returns only after etcd has confirmed the watcher: a
@@ -282,6 +449,15 @@ impl Client {
         guard
             .as_ref()
             .map(|c| c.watch_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the lease sub-client.
+    fn lease_client(&self) -> Result<etcd_client::LeaseClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.lease_client())
             .ok_or(Error::ClientClosed)
     }
 }
@@ -498,6 +674,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_lease_arguments_are_invalid_arguments() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for err in [
+            expect_err(client.grant(0, 0)).await,
+            expect_err(client.grant(-5, 0)).await,
+            expect_err(client.grant(60, -1)).await,
+            expect_err(client.revoke(0)).await,
+            expect_err(client.revoke(-7)).await,
+            expect_err(client.time_to_live(0, false)).await,
+            expect_err(client.time_to_live(-1, true)).await,
+            expect_err(client.refresh(0)).await,
+            expect_err(client.refresh(-1)).await,
+            expect_err(client.keep_alive(0, None)).await,
+            expect_err(client.keep_alive(-1, None)).await,
+            expect_err(client.keep_alive(1, Some(0.0))).await,
+            expect_err(client.keep_alive(1, Some(-0.5))).await,
+            expect_err(client.keep_alive(1, Some(f64::NAN))).await,
+            expect_err(client.keep_alive(1, Some(f64::INFINITY))).await,
+        ] {
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usable_lease_arguments_reach_the_connection_check() {
+        // Valid arguments pass validation and land on the (absent)
+        // connection: the refusal is the client state, not the argument.
+        let client = manual_client(ProcessGuard::new(), false);
+        for err in [
+            expect_err(client.grant(60, 0)).await,
+            expect_err(client.revoke(1)).await,
+            expect_err(client.time_to_live(1, true)).await,
+            expect_err(client.leases()).await,
+            expect_err(client.refresh(1)).await,
+            expect_err(client.keep_alive(1, Some(0.2))).await,
+        ] {
+            assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_invalid_txn_is_rejected_before_the_connection() {
         let client = manual_client(ProcessGuard::new(), false);
         // Hand-built over the public fields, bypassing the constructors:
@@ -546,6 +763,12 @@ mod tests {
             expect_err(client.delete(b"k", DeleteOptions::default())).await,
             expect_err(client.compact(1, CompactionOptions::default())).await,
             expect_err(client.txn(usable_txn())).await,
+            expect_err(client.grant(60, 0)).await,
+            expect_err(client.revoke(1)).await,
+            expect_err(client.time_to_live(1, false)).await,
+            expect_err(client.leases()).await,
+            expect_err(client.refresh(1)).await,
+            expect_err(client.keep_alive(1, None)).await,
         ] {
             assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
         }
@@ -564,6 +787,12 @@ mod tests {
             expect_err(client.delete(b"k", DeleteOptions::default())).await,
             expect_err(client.compact(1, CompactionOptions::default())).await,
             expect_err(client.txn(usable_txn())).await,
+            expect_err(client.grant(60, 0)).await,
+            expect_err(client.revoke(1)).await,
+            expect_err(client.time_to_live(1, false)).await,
+            expect_err(client.leases()).await,
+            expect_err(client.refresh(1)).await,
+            expect_err(client.keep_alive(1, None)).await,
         ] {
             assert!(matches!(err, Error::ClientClosed), "got {err:?}");
         }
