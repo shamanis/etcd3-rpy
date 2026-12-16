@@ -50,14 +50,146 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 
 ### What is in the package
 
-- `AsyncClient` / `Client` — the two clients; `client.kv` holds `put(key,
-  value)` and `get(key)`; `client.watch.watch(key, ...)` streams events
-  for a key, a range or a prefix, async and sync
-- `KeyValue`, `PutResponse`, `ResponseHeader`, `Event` — the data model
+- `AsyncClient` / `Client` — the two clients; `client.kv` holds `put`,
+  `get`, `get_range`, `delete` and `compact`; `client.watch.watch(key,
+  ...)` streams events for a key, a range or a prefix, async and sync
+- `KeyValue`, `PutResponse`, `GetResponse`, `DeleteResponse`,
+  `CompactionResponse`, `ResponseHeader`, `Event` — the data model
+- `prefix_range_end(prefix)` — the end of the range covering a prefix
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
 
 Keys and values are raw `bytes`, exactly as etcd stores them.
+
+### Reading and writing keys
+
+A read covers one key, a half-open range `[key, range_end)`, or every
+key with a prefix — the same selectors as a watch. The zero byte
+`b"\x00"` as `range_end` means "all keys from the key", and `b"\x00"`
+as both ends means every key in the store.
+
+```python
+import asyncio
+
+import etcd3_rpy
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        for i in range(5):
+            await client.kv.put(b"config/app/%d" % i, str(i).encode())
+
+        page = await client.kv.get_range(b"config/app/", prefix=True)
+        print(page.count)  # the whole range, not the page
+        for pair in page.kvs:
+            print(pair.key, pair.value)
+
+        one = await client.kv.get(b"config/app/1", revision=page.header.revision)
+        assert one is not None
+
+
+asyncio.run(main())
+```
+
+`get_range` options are keyword-only: `range_end`, `prefix`, `limit`
+(at most this many pairs), `revision` (the state as of this revision),
+`sort_order` (`"NONE"`, `"ASCEND"`, `"DESCEND"`) with `sort_target`
+(`"KEY"`, `"VERSION"`, `"CREATE"`, `"MOD"`, `"VALUE"`), `serializable`
+(a possibly stale local read), `keys_only`, `count_only`, and the
+`min_mod_revision` / `max_mod_revision` / `min_create_revision` /
+`max_create_revision` filters. The response carries `kvs`, `count` (the
+number of keys in the whole range — `limit` and the revision filters do
+not shrink it) and `more` (keys remain beyond the limit).
+
+**Paging.** etcd caps one response at 4 MB; for large ranges read in
+pages with `limit` and continue from the last returned key plus
+`b"\x00"`. Pin every page to the same `revision` to keep the snapshot
+consistent while you walk it:
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import prefix_range_end
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        prefix = b"paged/"
+        end = prefix_range_end(prefix)  # b"paged0": one past the prefix
+        for i in range(7):
+            await client.kv.put(prefix + str(i).encode(), b"x")
+
+        key = prefix
+        revision = None
+        while True:
+            page = await client.kv.get_range(
+                key, range_end=end, limit=3, revision=revision, keys_only=True
+            )
+            for pair in page.kvs:
+                print(pair.key)
+            if not page.more or not page.kvs:
+                break
+            key = page.kvs[-1].key + b"\x00"
+            if revision is None:
+                revision = page.header.revision
+
+
+asyncio.run(main())
+```
+
+`put` options are keyword-only too: `lease` (attach the key to a lease;
+0 keeps it lease-free), `prev_kv` (the response carries the pair as it
+was), `ignore_value` and `ignore_lease` (rewrite the key keeping its
+stored value or lease; `ignore_value` requires an empty `value` and
+`ignore_lease` requires `lease` to be 0). `delete` takes the same
+selectors as a read plus `prev_kv` to return the removed pairs — note
+that `delete(b"\x00", range_end=b"\x00")` removes **every** key in the
+store.
+
+`compact(revision)` drops the history before the revision (inclusive):
+reads at earlier revisions stop with `EtcdRequestError` and code
+`OUT_OF_RANGE`, and so do reads at revisions that do not exist yet.
+`physical=True` waits until etcd has removed the entries from its
+storage.
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import EtcdRequestError
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        # The previous pair comes back when asked for.
+        response = await client.kv.put(b"svc/name", b"api", prev_kv=True)
+        print(response.prev_kv)  # None: the key is new
+        response = await client.kv.put(b"svc/name", b"api2", prev_kv=True)
+        assert response.prev_kv is not None
+
+        # Rewrite keeping the stored value.
+        await client.kv.put(b"svc/name", b"", ignore_value=True)
+
+        # Delete one key or a whole prefix.
+        deleted = await client.kv.delete(b"svc/", prefix=True)
+        print(deleted.deleted)
+
+        # Compact the history: reads before the boundary stop working.
+        store = await client.kv.get_range(b"\x00", range_end=b"\x00", count_only=True)
+        await client.kv.compact(store.header.revision)
+        try:
+            await client.kv.get(b"svc/name", revision=store.header.revision - 1)
+        except EtcdRequestError as err:
+            print(err.code)  # OUT_OF_RANGE
+
+
+asyncio.run(main())
+```
+
+Bad arguments — an empty key, contradictory range selectors, negative
+numbers, unknown `sort_order`/`sort_target` names — raise
+`EtcdInvalidArgument` before anything is sent to etcd.
 
 ### Watching changes
 
@@ -185,12 +317,15 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 
 ## Status
 
-- KV: `put` and point `get`.
+- KV: `put` with `lease`/`prev_kv`/`ignore_value`/`ignore_lease`, point
+  `get` with `revision`/`serializable`, ranged `get_range` with paging,
+  sorting, response shapes and revision filters, `delete` (one key,
+  range or prefix, with `prev_kv`), and `compact` with `physical`.
 - Watch: a key, a range or a prefix, from a revision, with `prev_kv` and
   server-side filters; async and sync streams, confirmed creation,
   explicit resume after a break, compaction as a distinct error.
-- Ranged reads, transactions, lease, auth, cluster and maintenance APIs,
-  and the compatibility shims land step by step; see the changelog.
+- Transactions, lease, auth, cluster and maintenance APIs, and the
+  compatibility shims land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
 ## Development

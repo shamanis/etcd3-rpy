@@ -1,8 +1,10 @@
 """The sync and async clients expose the same methods and arguments.
 
-Both clients carry `kv` and `watch`; both watch sub-APIs take the same
-keyword options, and both stream classes expose the revision properties.
-The differences are only the awaitability and the iterator protocol.
+Both clients carry `kv` and `watch`; both KV sub-APIs take the same five
+operations with the same keyword-only options, both watch sub-APIs take
+the same keyword options, and both stream classes expose the revision
+properties. The differences are only the awaitability and the iterator
+protocol.
 """
 
 import inspect
@@ -18,6 +20,14 @@ WATCH_PARAMS = [
     "no_put",
     "no_delete",
 ]
+
+KV_POSITIONAL = {
+    "put": ["key", "value"],
+    "get": ["key"],
+    "get_range": ["key"],
+    "delete": ["key"],
+    "compact": ["revision"],
+}
 
 
 def _public_names(cls: type) -> set[str]:
@@ -50,7 +60,7 @@ def test_watch_subapis_expose_the_same_methods() -> None:
 
 def test_kv_subapis_expose_the_same_methods() -> None:
     assert _public_names(etcd3_rpy.Kv) == _public_names(etcd3_rpy.AsyncKv)
-    assert _public_names(etcd3_rpy.Kv) == {"put", "get"}
+    assert _public_names(etcd3_rpy.Kv) == {"put", "get", "get_range", "delete", "compact"}
 
 
 def test_streams_differ_only_in_the_protocol() -> None:
@@ -79,11 +89,29 @@ def test_operations_have_the_same_arguments() -> None:
     for sync_cls, async_cls, op in (
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "put"),
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "get"),
+        (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "get_range"),
+        (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "delete"),
+        (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "compact"),
         (etcd3_rpy.Watch, etcd3_rpy.AsyncWatch, "watch"),
     ):
         sync_params = list(inspect.signature(getattr(sync_cls, op)).parameters)
         async_params = list(inspect.signature(getattr(async_cls, op)).parameters)
         assert sync_params == async_params, (op, sync_params, async_params)
+
+
+def test_kv_operations_take_only_their_leads_positionally() -> None:
+    for cls in (etcd3_rpy.Kv, etcd3_rpy.AsyncKv):
+        for op, leads in KV_POSITIONAL.items():
+            parameters = inspect.signature(getattr(cls, op)).parameters
+            names = list(parameters)
+            # The bound method reports `self` first.
+            assert names[1 : 1 + len(leads)] == leads, (cls, op, names)
+            for name in names[1 + len(leads) :]:
+                assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, (
+                    cls,
+                    op,
+                    name,
+                )
 
 
 def test_watch_takes_only_the_key_positionally() -> None:

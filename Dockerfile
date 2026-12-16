@@ -31,7 +31,21 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
     UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_LINK_MODE=copy
 RUN uv python install 3.12 3.13 3.14 \
- && uv tool install maturin==1.16.0
+ && uv tool install maturin==1.16.0 \
+ && case "$TARGETARCH" in \
+      arm64) UV_TRIPLE=aarch64 ;; \
+      amd64) UV_TRIPLE=x86_64 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && ln -s "cpython-3.12-linux-${UV_TRIPLE}-gnu" /opt/uv/python/default
+
+# Point PyO3 at the uv-managed Python 3.12: test binaries and the stub
+# generator build the library WITHOUT the extension-module feature, so they
+# link libpython instead of leaving its symbols to the interpreter process.
+# The maturin wheel itself enables extension-module (pyproject.toml) and
+# never needs these.
+ENV PYO3_PYTHON=/opt/uv/python/default/bin/python3.12 \
+    LD_LIBRARY_PATH=/opt/uv/python/default/lib
 
 # Docker CLI only (socket is mounted from the host at run time); static build
 # for the image architecture.

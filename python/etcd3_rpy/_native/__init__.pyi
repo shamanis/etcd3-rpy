@@ -9,7 +9,10 @@ __all__ = [
     "AsyncWatch",
     "AsyncWatchStream",
     "Client",
+    "CompactionResponse",
+    "DeleteResponse",
     "Event",
+    "GetResponse",
     "KeyValue",
     "Kv",
     "PutResponse",
@@ -17,6 +20,7 @@ __all__ = [
     "Watch",
     "WatchStream",
     "configure",
+    "prefix_range_end",
     "version",
 ]
 
@@ -63,13 +67,40 @@ class AsyncKv:
     r"""
     Key-value operations of the async client.
     """
-    def put(self, key: builtins.bytes, value: builtins.bytes) -> typing.Awaitable[PutResponse]:
+    def put(self, key: builtins.bytes, value: builtins.bytes, *, lease: builtins.int = 0, prev_kv: builtins.bool = False, ignore_value: builtins.bool = False, ignore_lease: builtins.bool = False) -> typing.Awaitable[PutResponse]:
         r"""
         Store a key-value pair.
+        
+        Options are keyword-only: `lease` (0 keeps the key lease-free),
+        `prev_kv` (the response carries the pair as it was), `ignore_value`
+        (keep the stored value; `value` must be empty) and `ignore_lease`
+        (keep the stored lease; `lease` must be 0).
         """
-    def get(self, key: builtins.bytes) -> typing.Awaitable[typing.Optional[KeyValue]]:
+    def get(self, key: builtins.bytes, *, revision: typing.Optional[builtins.int] = None, serializable: builtins.bool = False) -> typing.Awaitable[typing.Optional[KeyValue]]:
         r"""
         Read one key; `None` when it does not exist.
+        
+        Options are keyword-only: `revision` (the state as of this
+        revision) and `serializable` (a possibly stale local read).
+        """
+    def get_range(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, limit: typing.Optional[builtins.int] = None, revision: typing.Optional[builtins.int] = None, sort_order: typing.Literal['NONE', 'ASCEND', 'DESCEND'] = "NONE", sort_target: typing.Literal['KEY', 'VERSION', 'CREATE', 'MOD', 'VALUE'] = "KEY", serializable: builtins.bool = False, keys_only: builtins.bool = False, count_only: builtins.bool = False, min_mod_revision: typing.Optional[builtins.int] = None, max_mod_revision: typing.Optional[builtins.int] = None, min_create_revision: typing.Optional[builtins.int] = None, max_create_revision: typing.Optional[builtins.int] = None) -> typing.Awaitable[GetResponse]:
+        r"""
+        Read a range of keys and get the matched pairs, their total count
+        and whether more remain.
+        
+        The selectors are the watch's: one key, `range_end` (half-open
+        `[key, range_end)`, the zero byte for all keys from the key) or
+        `prefix`. Options are keyword-only.
+        """
+    def delete(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, prev_kv: builtins.bool = False) -> typing.Awaitable[DeleteResponse]:
+        r"""
+        Delete one key or a range of keys with the same selectors as a
+        read; `prev_kv=True` returns the removed pairs.
+        """
+    def compact(self, revision: builtins.int, *, physical: builtins.bool = False) -> typing.Awaitable[CompactionResponse]:
+        r"""
+        Compact the event history up to the revision (inclusive);
+        `physical=True` waits until etcd has removed the entries.
         """
 
 @typing.final
@@ -153,6 +184,36 @@ class Client:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class CompactionResponse:
+    r"""
+    The response to a compaction.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class DeleteResponse:
+    r"""
+    The response to a delete.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    @property
+    def deleted(self) -> builtins.int:
+        r"""
+        The number of keys the delete removed.
+        """
+    @property
+    def prev_kvs(self) -> builtins.list[KeyValue]:
+        r"""
+        The removed pairs, when the request asked for them.
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class Event:
     r"""
     One watch event.
@@ -174,6 +235,32 @@ class Event:
         """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class GetResponse:
+    r"""
+    The response to a ranged read.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    @property
+    def kvs(self) -> builtins.list[KeyValue]:
+        r"""
+        The pairs matched by the read, in key order.
+        """
+    @property
+    def count(self) -> builtins.int:
+        r"""
+        The number of keys in the range; independent of `limit` and the
+        revision filters.
+        """
+    @property
+    def more(self) -> builtins.bool:
+        r"""
+        Keys remain in the range beyond the returned page.
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
@@ -202,13 +289,25 @@ class Kv:
     r"""
     Key-value operations of the sync client.
     """
-    def put(self, key: builtins.bytes, value: builtins.bytes) -> PutResponse:
+    def put(self, key: builtins.bytes, value: builtins.bytes, *, lease: builtins.int = 0, prev_kv: builtins.bool = False, ignore_value: builtins.bool = False, ignore_lease: builtins.bool = False) -> PutResponse:
         r"""
-        Store a key-value pair.
+        Store a key-value pair with the same options as the async put.
         """
-    def get(self, key: builtins.bytes) -> typing.Optional[KeyValue]:
+    def get(self, key: builtins.bytes, *, revision: typing.Optional[builtins.int] = None, serializable: builtins.bool = False) -> typing.Optional[KeyValue]:
         r"""
-        Read one key; `None` when it does not exist.
+        Read one key with the same options as the async get.
+        """
+    def get_range(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, limit: typing.Optional[builtins.int] = None, revision: typing.Optional[builtins.int] = None, sort_order: typing.Literal['NONE', 'ASCEND', 'DESCEND'] = "NONE", sort_target: typing.Literal['KEY', 'VERSION', 'CREATE', 'MOD', 'VALUE'] = "KEY", serializable: builtins.bool = False, keys_only: builtins.bool = False, count_only: builtins.bool = False, min_mod_revision: typing.Optional[builtins.int] = None, max_mod_revision: typing.Optional[builtins.int] = None, min_create_revision: typing.Optional[builtins.int] = None, max_create_revision: typing.Optional[builtins.int] = None) -> GetResponse:
+        r"""
+        Read a range of keys with the same options as the async read.
+        """
+    def delete(self, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, prev_kv: builtins.bool = False) -> DeleteResponse:
+        r"""
+        Delete with the same options as the async delete.
+        """
+    def compact(self, revision: builtins.int, *, physical: builtins.bool = False) -> CompactionResponse:
+        r"""
+        Compact the history with the same options as the async compaction.
         """
 
 @typing.final
@@ -218,6 +317,11 @@ class PutResponse:
     """
     @property
     def header(self) -> ResponseHeader: ...
+    @property
+    def prev_kv(self) -> typing.Optional[KeyValue]:
+        r"""
+        The pair as it was before the put, when the request asked for it.
+        """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
@@ -290,6 +394,13 @@ def configure(worker_threads: typing.Optional[builtins.int] = None, max_blocking
     [`exceptions::runtime_error`] - the same contract
     `torch.set_num_interop_threads` has. Only synchronous operations do not
     count: the sync runtime is not configurable.
+    """
+
+def prefix_range_end(prefix: builtins.bytes) -> builtins.bytes:
+    r"""
+    The end of the range covering every key with the prefix: `b"abc"`
+    gives `b"abd"`, `b"ab\xff"` gives `b"ac"`, a prefix of only `0xFF`
+    bytes gives `b"\x00"`. An empty prefix raises `EtcdInvalidArgument`.
     """
 
 def version() -> builtins.str:
