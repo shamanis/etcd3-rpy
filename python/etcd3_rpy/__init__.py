@@ -13,6 +13,7 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
     Client as Client,
     Watch as Watch,
     WatchStream as WatchStream,
+    Compare as Compare,
     CompactionResponse as CompactionResponse,
     DeleteResponse as DeleteResponse,
     Event as Event,
@@ -22,6 +23,8 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
     PutResponse as PutResponse,
     ResponseHeader as ResponseHeader,
     RustPanic as RustPanic,
+    TxnOp as TxnOp,
+    TxnResponse as TxnResponse,
     configure as configure,
     prefix_range_end as prefix_range_end,
     version as version,
@@ -56,6 +59,10 @@ __all__ = [
     "WatchStream",
     # kv helpers
     "prefix_range_end",
+    # transaction vocabulary
+    "Compare",
+    "TxnOp",
+    "TxnResponse",
     # data model
     "Event",
     "KeyValue",

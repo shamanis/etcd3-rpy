@@ -15,6 +15,7 @@ use crate::bridge::future_into_py;
 use crate::convert::Bytes;
 use crate::exceptions;
 use crate::runtime::block_on_detached;
+use crate::txn::{Compare, TxnOp, TxnResponse, txn_from_parts};
 
 /// One key-value pair as stored by etcd.
 #[gen_stub_pyclass]
@@ -96,6 +97,12 @@ impl KeyValue {
 #[derive(Clone)]
 pub(crate) struct ResponseHeader {
     inner: etcd3_rpy_core::model::ResponseHeader,
+}
+
+impl ResponseHeader {
+    pub(crate) fn new(inner: etcd3_rpy_core::model::ResponseHeader) -> Self {
+        Self { inner }
+    }
 }
 
 #[gen_stub_pymethods]
@@ -360,7 +367,7 @@ impl AsyncKv {
 }
 
 /// The keyword options of a put, as Python passes them.
-fn put_options_from(
+pub(crate) fn put_options_from(
     lease: i64,
     prev_kv: bool,
     ignore_value: bool,
@@ -377,7 +384,7 @@ fn put_options_from(
 /// The keyword options of a read, as Python passes them. The sort names
 /// are parsed here so an unknown name fails before anything is sent.
 #[allow(clippy::too_many_arguments)] // mirrors the Python keyword surface
-fn get_options_from(
+pub(crate) fn get_options_from(
     range_end: Option<Bytes>,
     prefix: bool,
     limit: Option<i64>,
@@ -410,7 +417,11 @@ fn get_options_from(
 }
 
 /// The keyword options of a delete, as Python passes them.
-fn delete_options_from(range_end: Option<Bytes>, prefix: bool, prev_kv: bool) -> CoreDeleteOptions {
+pub(crate) fn delete_options_from(
+    range_end: Option<Bytes>,
+    prefix: bool,
+    prev_kv: bool,
+) -> CoreDeleteOptions {
     CoreDeleteOptions {
         range_end: range_end.map(|bytes| bytes.0),
         prefix,
@@ -630,6 +641,34 @@ impl AsyncKv {
                 .map(CompactionResponse::new)
         })
     }
+
+    /// Run one transaction: `compare`, `success` and `failure` are lists
+    /// of `Compare` and `TxnOp` objects. Every comparison must hold for
+    /// the `success` list to apply, otherwise the `failure` list applies;
+    /// the branch runs atomically, all of it or none of it.
+    #[pyo3(signature = (*, compare=None, success=None, failure=None))]
+    #[gen_stub(override_return_type(
+        type_repr = "typing.Awaitable[TxnResponse]",
+        imports = ("typing"),
+    ))]
+    fn txn<'py>(
+        &self,
+        py: Python<'py>,
+        compare: Option<Vec<pyo3::PyRef<'py, Compare>>>,
+        success: Option<Vec<pyo3::PyRef<'py, TxnOp>>>,
+        failure: Option<Vec<pyo3::PyRef<'py, TxnOp>>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.core.clone();
+        let txn = txn_from_parts(
+            compare.unwrap_or_default(),
+            success.unwrap_or_default(),
+            failure.unwrap_or_default(),
+        );
+        future_into_py(
+            py,
+            async move { client.txn(txn).await.map(TxnResponse::new) },
+        )
+    }
 }
 
 /// Key-value operations of the sync client.
@@ -783,6 +822,27 @@ impl Kv {
                 .await
                 .map(CompactionResponse::new)
         })
+    }
+
+    /// Run one transaction with the same arguments as the async txn.
+    #[pyo3(signature = (*, compare=None, success=None, failure=None))]
+    fn txn(
+        &self,
+        py: Python<'_>,
+        compare: Option<Vec<pyo3::PyRef<'_, Compare>>>,
+        success: Option<Vec<pyo3::PyRef<'_, TxnOp>>>,
+        failure: Option<Vec<pyo3::PyRef<'_, TxnOp>>>,
+    ) -> PyResult<TxnResponse> {
+        let client = self.core.clone();
+        let txn = txn_from_parts(
+            compare.unwrap_or_default(),
+            success.unwrap_or_default(),
+            failure.unwrap_or_default(),
+        );
+        block_on_detached(
+            py,
+            async move { client.txn(txn).await.map(TxnResponse::new) },
+        )
     }
 }
 

@@ -9,12 +9,18 @@ from etcd3_rpy import (
     AsyncClient,
     AsyncWatchStream,
     Client,
+    Compare,
+    DeleteResponse,
     EtcdCompacted,
     EtcdError,
     EtcdWatchCancelled,
     EtcdWatchInterrupted,
     Event,
+    GetResponse,
     KeyValue,
+    PutResponse,
+    TxnOp,
+    TxnResponse,
     prefix_range_end,
 )
 
@@ -127,6 +133,50 @@ def read_prefix_in_pages_sync(endpoints: list[str], prefix: bytes) -> list[KeyVa
     return items
 
 
+async def transact(endpoints: list[str], key: bytes) -> list[PutResponse]:
+    """A conditional write, a nested transaction and the answer of the
+    executed branch: isinstance narrows every answer to the same class the
+    top-level operations return."""
+    client = await AsyncClient.connect(endpoints)
+    puts: list[PutResponse] = []
+    try:
+        response = await client.kv.txn(
+            compare=[Compare.value(key, "EQUAL", b"expected")],
+            success=[TxnOp.put(key, b"new"), TxnOp.get(key)],
+            failure=[TxnOp.get(key)],
+        )
+        if not response.succeeded:
+            response = await client.kv.txn(
+                compare=[Compare.version(key, "EQUAL", 0)],
+                success=[TxnOp.txn(success=[TxnOp.put(key, b"nested")])],
+                failure=[TxnOp.delete(key, prev_kv=True)],
+            )
+        for op in response.responses:
+            if isinstance(op, PutResponse):
+                puts.append(op)
+            elif isinstance(op, GetResponse):
+                assert op.count >= 0
+            elif isinstance(op, DeleteResponse):
+                assert op.deleted >= 0
+            elif isinstance(op, TxnResponse):
+                assert isinstance(op.succeeded, bool)
+        return puts
+    finally:
+        await client.close()
+
+
+def transact_sync(endpoints: list[str], key: bytes) -> bool:
+    """The synchronous txn takes the same lists and returns the same
+    response."""
+    with Client.connect(endpoints) as client:
+        response = client.kv.txn(
+            compare=[Compare.value(key, "EQUAL", b"expected")],
+            success=[TxnOp.put(key, b"sync")],
+        )
+        assert response.header.revision >= 0
+        return response.succeeded
+
+
 def main() -> None:
     # The file is a type-checking fixture; running it only proves the
     # stubs install and import. No etcd is implied at these addresses.
@@ -137,6 +187,8 @@ def main() -> None:
         follow_sync(["http://127.0.0.1:2379"], b"typing/key", 0)
         asyncio.run(read_prefix_in_pages(["http://127.0.0.1:2379"], b"typing/", 10))
         read_prefix_in_pages_sync(["http://127.0.0.1:2379"], b"typing/")
+        asyncio.run(transact(["http://127.0.0.1:2379"], b"typing/txn"))
+        transact_sync(["http://127.0.0.1:2379"], b"typing/txn")
     except EtcdError:
         pass
 

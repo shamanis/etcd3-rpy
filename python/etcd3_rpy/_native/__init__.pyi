@@ -10,6 +10,7 @@ __all__ = [
     "AsyncWatchStream",
     "Client",
     "CompactionResponse",
+    "Compare",
     "DeleteResponse",
     "Event",
     "GetResponse",
@@ -17,6 +18,8 @@ __all__ = [
     "Kv",
     "PutResponse",
     "ResponseHeader",
+    "TxnOp",
+    "TxnResponse",
     "Watch",
     "WatchStream",
     "configure",
@@ -101,6 +104,13 @@ class AsyncKv:
         r"""
         Compact the event history up to the revision (inclusive);
         `physical=True` waits until etcd has removed the entries.
+        """
+    def txn(self, *, compare: typing.Optional[typing.Sequence[Compare]] = None, success: typing.Optional[typing.Sequence[TxnOp]] = None, failure: typing.Optional[typing.Sequence[TxnOp]] = None) -> typing.Awaitable[TxnResponse]:
+        r"""
+        Run one transaction: `compare`, `success` and `failure` are lists
+        of `Compare` and `TxnOp` objects. Every comparison must hold for
+        the `success` list to apply, otherwise the `failure` list applies;
+        the branch runs atomically, all of it or none of it.
         """
 
 @typing.final
@@ -190,6 +200,43 @@ class CompactionResponse:
     """
     @property
     def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Compare:
+    r"""
+    One comparison of a transaction: a key (or every key of a range)
+    against a value of one of its fields.
+    """
+    @classmethod
+    def value(cls, key: builtins.bytes, op: typing.Literal['EQUAL', 'NOT_EQUAL', 'GREATER', 'LESS'], value: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None) -> Compare:
+        r"""
+        Compare the stored value of the key, byte by byte.
+        """
+    @classmethod
+    def version(cls, key: builtins.bytes, op: typing.Literal['EQUAL', 'NOT_EQUAL', 'GREATER', 'LESS'], version: builtins.int, *, range_end: typing.Optional[builtins.bytes] = None) -> Compare:
+        r"""
+        Compare the version of the key; zero for a key that does not exist.
+        """
+    @classmethod
+    def create_revision(cls, key: builtins.bytes, op: typing.Literal['EQUAL', 'NOT_EQUAL', 'GREATER', 'LESS'], revision: builtins.int, *, range_end: typing.Optional[builtins.bytes] = None) -> Compare:
+        r"""
+        Compare the revision that created the key; zero for a key that does
+        not exist.
+        """
+    @classmethod
+    def mod_revision(cls, key: builtins.bytes, op: typing.Literal['EQUAL', 'NOT_EQUAL', 'GREATER', 'LESS'], revision: builtins.int, *, range_end: typing.Optional[builtins.bytes] = None) -> Compare:
+        r"""
+        Compare the revision that last modified the key; zero for a key
+        that does not exist.
+        """
+    @classmethod
+    def lease(cls, key: builtins.bytes, op: typing.Literal['EQUAL', 'NOT_EQUAL', 'GREATER', 'LESS'], lease: builtins.int, *, range_end: typing.Optional[builtins.bytes] = None) -> Compare:
+        r"""
+        Compare the lease the key is attached to; zero when the key is
+        lease-free or does not exist.
+        """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
@@ -309,6 +356,10 @@ class Kv:
         r"""
         Compact the history with the same options as the async compaction.
         """
+    def txn(self, *, compare: typing.Optional[typing.Sequence[Compare]] = None, success: typing.Optional[typing.Sequence[TxnOp]] = None, failure: typing.Optional[typing.Sequence[TxnOp]] = None) -> TxnResponse:
+        r"""
+        Run one transaction with the same arguments as the async txn.
+        """
 
 @typing.final
 class PutResponse:
@@ -338,6 +389,62 @@ class ResponseHeader:
     def revision(self) -> builtins.int: ...
     @property
     def raft_term(self) -> builtins.int: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class TxnOp:
+    r"""
+    One operation inside a transaction branch: the same options as the
+    top-level KV operations, or a nested transaction.
+    """
+    @classmethod
+    def put(cls, key: builtins.bytes, value: builtins.bytes, *, lease: builtins.int = 0, prev_kv: builtins.bool = False, ignore_value: builtins.bool = False, ignore_lease: builtins.bool = False) -> TxnOp:
+        r"""
+        A put with the same options as the top-level put.
+        """
+    @classmethod
+    def get(cls, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, limit: typing.Optional[builtins.int] = None, revision: typing.Optional[builtins.int] = None, sort_order: typing.Literal['NONE', 'ASCEND', 'DESCEND'] = "NONE", sort_target: typing.Literal['KEY', 'VERSION', 'CREATE', 'MOD', 'VALUE'] = "KEY", serializable: builtins.bool = False, keys_only: builtins.bool = False, count_only: builtins.bool = False, min_mod_revision: typing.Optional[builtins.int] = None, max_mod_revision: typing.Optional[builtins.int] = None, min_create_revision: typing.Optional[builtins.int] = None, max_create_revision: typing.Optional[builtins.int] = None) -> TxnOp:
+        r"""
+        A read that always answers with the full ranged-read response, with
+        the same options as the top-level `get_range`.
+        """
+    @classmethod
+    def delete(cls, key: builtins.bytes, *, range_end: typing.Optional[builtins.bytes] = None, prefix: builtins.bool = False, prev_kv: builtins.bool = False) -> TxnOp:
+        r"""
+        A delete with the same options as the top-level delete.
+        """
+    @classmethod
+    def txn(cls, *, compare: typing.Optional[typing.Sequence[Compare]] = None, success: typing.Optional[typing.Sequence[TxnOp]] = None, failure: typing.Optional[typing.Sequence[TxnOp]] = None) -> TxnOp:
+        r"""
+        A nested transaction with its own comparisons and branches; at most
+        32 levels of nesting.
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class TxnResponse:
+    r"""
+    The answer to a transaction: whether the comparisons held, and the
+    answers of the executed branch in its order. A `succeeded` of `False`
+    means the `failure` branch ran — the transaction itself still
+    succeeded as a call.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    @property
+    def succeeded(self) -> builtins.bool:
+        r"""
+        Whether the comparisons held; `False` means the failure branch ran.
+        """
+    @property
+    def responses(self) -> builtins.list[PutResponse | GetResponse | DeleteResponse | TxnResponse]:
+        r"""
+        The answers of the executed branch, in its order: `PutResponse`,
+        `GetResponse`, `DeleteResponse`, or a nested `TxnResponse` on the
+        place of a nested transaction.
+        """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 

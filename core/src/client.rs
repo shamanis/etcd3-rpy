@@ -16,9 +16,12 @@ use etcd_client::Client as CrateClient;
 
 use crate::error::Error;
 use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
-use crate::model::{CompactionResponse, DeleteResponse, GetResponse, KeyValue, PutResponse};
+use crate::model::{
+    CompactionResponse, DeleteResponse, GetResponse, KeyValue, PutResponse, TxnResponse,
+};
 use crate::process::ProcessGuard;
 use crate::stream::{CrateSource, EventStream, confirm};
+use crate::txn::Txn;
 use crate::watch::WatchOptions;
 
 /// A connection to etcd.
@@ -187,6 +190,24 @@ impl Client {
         Ok(CompactionResponse::from(response))
     }
 
+    /// Run one transaction: every comparison must hold for the `success`
+    /// branch to apply, otherwise the `failure` branch applies. The branch
+    /// runs atomically — all of it, or none of it: etcd rejects the whole
+    /// transaction when one of its operations cannot run, and nothing is
+    /// applied.
+    ///
+    /// # Errors
+    /// A tree that does not pass [`Txn::validate`] is an
+    /// [`Error::InvalidArgument`] raised before anything is sent; failures
+    /// of etcd map per the error module.
+    pub async fn txn(&self, txn: Txn) -> Result<TxnResponse, Error> {
+        self.check_usable()?;
+        txn.validate()?;
+        let mut kv = self.kv_client()?;
+        let response = kv.txn(txn.to_crate()).await?;
+        Ok(TxnResponse::from(response))
+    }
+
     /// Start a watch, confirmed by etcd.
     ///
     /// The call returns only after etcd has confirmed the watcher: a
@@ -271,10 +292,22 @@ mod tests {
     use crate::error::Error;
     use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
     use crate::process::ProcessGuard;
+    use crate::txn::{Txn, TxnOp};
     use crate::watch::WatchOptions;
     use std::future::Future;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
+
+    /// A transaction that passes every local check; the (absent)
+    /// connection is what a manual client fails on next.
+    fn usable_txn() -> Txn {
+        Txn {
+            success: vec![
+                TxnOp::put(b"txn/key", b"v", PutOptions::default()).expect("a usable put"),
+            ],
+            ..Txn::default()
+        }
+    }
 
     /// The error of a future that must fail; no `Debug` bounds needed.
     async fn expect_err<T>(fut: impl Future<Output = Result<T, Error>>) -> Error {
@@ -465,6 +498,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invalid_txn_is_rejected_before_the_connection() {
+        let client = manual_client(ProcessGuard::new(), false);
+        // Hand-built over the public fields, bypassing the constructors:
+        // the empty key and the excess nesting must be caught before the
+        // (absent) connection is touched.
+        let empty_key = Txn {
+            success: vec![TxnOp::Put {
+                key: Vec::new(),
+                value: b"v".to_vec(),
+                options: PutOptions::default(),
+            }],
+            ..Txn::default()
+        };
+        let err = expect_err(client.txn(empty_key)).await;
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+
+        let mut deep = Txn {
+            success: vec![
+                TxnOp::put(b"txn/key", b"v", PutOptions::default()).expect("a usable put"),
+            ],
+            ..Txn::default()
+        };
+        for _ in 0..33 {
+            deep = Txn {
+                failure: vec![TxnOp::Txn(deep)],
+                ..Txn::default()
+            };
+        }
+        let err = expect_err(client.txn(deep)).await;
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
     async fn a_forked_client_refuses_watch_too() {
         let client = manual_client(ProcessGuard::in_other_process(), false);
         let err = expect_err(client.watch(b"key", WatchOptions::default())).await;
@@ -479,6 +545,7 @@ mod tests {
             expect_err(client.get_range(b"k", GetOptions::default())).await,
             expect_err(client.delete(b"k", DeleteOptions::default())).await,
             expect_err(client.compact(1, CompactionOptions::default())).await,
+            expect_err(client.txn(usable_txn())).await,
         ] {
             assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
         }
@@ -496,6 +563,7 @@ mod tests {
             expect_err(client.get_range(b"k", GetOptions::default())).await,
             expect_err(client.delete(b"k", DeleteOptions::default())).await,
             expect_err(client.compact(1, CompactionOptions::default())).await,
+            expect_err(client.txn(usable_txn())).await,
         ] {
             assert!(matches!(err, Error::ClientClosed), "got {err:?}");
         }

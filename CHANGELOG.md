@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Transactions on both clients: `kv.txn(*, compare=(), success=(),
+  failure=())` applies one branch atomically, chosen by the conjunction
+  of its compares. `Compare.value`/`version`/`create_revision`/
+  `mod_revision`/`lease` build comparisons with `"EQUAL"`/
+  `"NOT_EQUAL"`/`"GREATER"`/`"LESS"` and an optional `range_end`
+  covering every key of the range; `TxnOp.put`/`get`/`delete` carry the
+  same options as the top-level operations, and `TxnOp.txn` nests, at
+  most 32 levels. `TxnResponse` carries `succeeded`, the
+  whole-transaction `header` and `responses` — the answers of the
+  executed branch as the same classes the top-level operations return.
+  When one operation of the branch cannot run, etcd rejects the whole
+  transaction: `EtcdRequestError` with the gRPC code and nothing
+  applied. Bad compares and operations raise `EtcdInvalidArgument`
+  where they are built.
 - KV sub-API for both clients: `put` with keyword options `lease`,
   `prev_kv`, `ignore_value` and `ignore_lease`; point `get` with
   `revision` and `serializable`; `get_range` over a key, a range or a

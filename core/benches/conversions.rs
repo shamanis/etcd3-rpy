@@ -1,9 +1,9 @@
 //! Criterion benches for the hot conversion paths: a key-value pair, a
-//! watch event and a ranged-read answer crossing from the client crate
-//! into the library model.
+//! watch event, a ranged-read answer and a transaction answer crossing
+//! from the client crate into the library model.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use etcd3_rpy_core::model::{Event, GetResponse, KeyValue};
+use etcd3_rpy_core::model::{Event, GetResponse, KeyValue, TxnResponse};
 
 fn sample_kv() -> etcd_client::KeyValue {
     etcd_client::KeyValue(etcd_client::proto::PbKeyValue {
@@ -57,6 +57,74 @@ fn sample_get_response() -> etcd_client::GetResponse {
     })
 }
 
+/// A transaction answer of 20 operations — puts, a read, a delete and one
+/// nested transaction — the shape a batched write produces.
+fn sample_txn_response() -> etcd_client::TxnResponse {
+    let mut responses: Vec<etcd_client::proto::PbResponseOp> = (0..17)
+        .map(|index| etcd_client::proto::PbResponseOp {
+            response: Some(etcd_client::proto::PbTxnOpResponse::ResponsePut(
+                etcd_client::proto::PbPutResponse {
+                    header: Some(etcd_client::proto::PbResponseHeader {
+                        revision: (index + 1) as i64,
+                        ..Default::default()
+                    }),
+                    prev_kv: None,
+                },
+            )),
+        })
+        .collect();
+    responses.push(etcd_client::proto::PbResponseOp {
+        response: Some(etcd_client::proto::PbTxnOpResponse::ResponseRange(
+            etcd_client::proto::PbRangeResponse {
+                header: Some(etcd_client::proto::PbResponseHeader {
+                    revision: 18,
+                    ..Default::default()
+                }),
+                kvs: vec![etcd_client::proto::PbKeyValue {
+                    key: b"txn/read/key".to_vec(),
+                    value: b"0123456789abcdef0123456789abcdef".to_vec(),
+                    create_revision: 10,
+                    mod_revision: 12,
+                    version: 3,
+                    lease: 77,
+                }],
+                count: 1,
+                more: false,
+            },
+        )),
+    });
+    responses.push(etcd_client::proto::PbResponseOp {
+        response: Some(etcd_client::proto::PbTxnOpResponse::ResponseDeleteRange(
+            etcd_client::proto::PbDeleteResponse {
+                header: Some(etcd_client::proto::PbResponseHeader {
+                    revision: 19,
+                    ..Default::default()
+                }),
+                deleted: 1,
+                prev_kvs: Vec::new(),
+            },
+        )),
+    });
+    responses.push(etcd_client::proto::PbResponseOp {
+        response: Some(etcd_client::proto::PbTxnOpResponse::ResponseTxn(
+            etcd_client::proto::PbTxnResponse {
+                succeeded: false,
+                ..Default::default()
+            },
+        )),
+    });
+    etcd_client::TxnResponse(etcd_client::proto::PbTxnResponse {
+        header: Some(etcd_client::proto::PbResponseHeader {
+            cluster_id: 1,
+            member_id: 2,
+            revision: 21,
+            raft_term: 4,
+        }),
+        succeeded: true,
+        responses,
+    })
+}
+
 fn bench_kv_conversion(c: &mut Criterion) {
     let wrapper = sample_kv();
     c.bench_function("kv_conversion/from_reference", |b| {
@@ -78,10 +146,18 @@ fn bench_get_response_conversion(c: &mut Criterion) {
     });
 }
 
+fn bench_txn_response_conversion(c: &mut Criterion) {
+    let wrapper = sample_txn_response();
+    c.bench_function("txn_response_conversion/20_ops", |b| {
+        b.iter(|| TxnResponse::from(wrapper.clone()))
+    });
+}
+
 criterion_group!(
     benches,
     bench_kv_conversion,
     bench_event_conversion,
-    bench_get_response_conversion
+    bench_get_response_conversion,
+    bench_txn_response_conversion
 );
 criterion_main!(benches);

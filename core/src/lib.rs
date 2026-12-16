@@ -13,6 +13,7 @@ pub mod model;
 pub mod process;
 mod range;
 pub mod stream;
+pub mod txn;
 pub mod watch;
 
 /// The core version, as reported by the Python package.

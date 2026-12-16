@@ -123,6 +123,55 @@ impl From<etcd_client::CompactionResponse> for CompactionResponse {
     }
 }
 
+/// The response to one operation of an executed transaction branch: the
+/// same shape the operation returns at the top level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxnOpResponse {
+    Put(PutResponse),
+    Get(GetResponse),
+    Delete(DeleteResponse),
+    /// A nested transaction's own response. Its header stays zeroed —
+    /// etcd attaches headers only to the top-level transaction.
+    Txn(TxnResponse),
+}
+
+impl From<etcd_client::TxnOpResponse> for TxnOpResponse {
+    fn from(op: etcd_client::TxnOpResponse) -> Self {
+        match op {
+            etcd_client::TxnOpResponse::Put(put) => TxnOpResponse::Put(PutResponse::from(put)),
+            etcd_client::TxnOpResponse::Get(get) => TxnOpResponse::Get(GetResponse::from(get)),
+            etcd_client::TxnOpResponse::Delete(delete) => {
+                TxnOpResponse::Delete(DeleteResponse::from(delete))
+            }
+            etcd_client::TxnOpResponse::Txn(txn) => TxnOpResponse::Txn(TxnResponse::from(txn)),
+        }
+    }
+}
+
+/// The response to a transaction: whether the comparisons held, and the
+/// answers of the executed branch in its order. A false `succeeded` means
+/// the `failure` branch ran — the transaction still succeeded as a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnResponse {
+    pub header: ResponseHeader,
+    pub succeeded: bool,
+    pub responses: Vec<TxnOpResponse>,
+}
+
+impl From<etcd_client::TxnResponse> for TxnResponse {
+    fn from(resp: etcd_client::TxnResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            succeeded: resp.succeeded(),
+            responses: resp
+                .op_responses()
+                .into_iter()
+                .map(TxnOpResponse::from)
+                .collect(),
+        }
+    }
+}
+
 /// The kind of a watch event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
@@ -173,11 +222,11 @@ impl From<&etcd_client::Event> for Event {
 mod tests {
     use super::{
         CompactionResponse, DeleteResponse, Event, EventType, GetResponse, KeyValue, PutResponse,
-        ResponseHeader,
+        ResponseHeader, TxnOpResponse, TxnResponse,
     };
     use etcd_client::proto::{
         PbCompactionResponse, PbDeleteResponse, PbEvent, PbKeyValue, PbPutResponse,
-        PbRangeResponse, PbResponseHeader,
+        PbRangeResponse, PbResponseHeader, PbResponseOp, PbTxnOpResponse, PbTxnResponse,
     };
 
     fn pb_kv(key: &[u8], value: &[u8]) -> PbKeyValue {
@@ -309,6 +358,86 @@ mod tests {
                 }),
             }));
         assert_eq!(resp.header.revision, 16);
+    }
+
+    #[test]
+    fn txn_response_carries_succeeded_and_every_operation_kind() {
+        let pb = etcd_client::TxnResponse(PbTxnResponse {
+            header: Some(PbResponseHeader {
+                revision: 9,
+                ..Default::default()
+            }),
+            succeeded: true,
+            responses: vec![
+                PbResponseOp {
+                    response: Some(PbTxnOpResponse::ResponsePut(PbPutResponse {
+                        header: Some(PbResponseHeader {
+                            revision: 9,
+                            ..Default::default()
+                        }),
+                        prev_kv: Some(pb_kv(b"k", b"old")),
+                    })),
+                },
+                PbResponseOp {
+                    response: Some(PbTxnOpResponse::ResponseRange(PbRangeResponse {
+                        kvs: vec![pb_kv(b"k1", b"v1")],
+                        count: 1,
+                        ..Default::default()
+                    })),
+                },
+                PbResponseOp {
+                    response: Some(PbTxnOpResponse::ResponseDeleteRange(PbDeleteResponse {
+                        deleted: 1,
+                        ..Default::default()
+                    })),
+                },
+                PbResponseOp {
+                    response: Some(PbTxnOpResponse::ResponseTxn(PbTxnResponse {
+                        succeeded: false,
+                        ..Default::default()
+                    })),
+                },
+            ],
+        });
+        let txn = TxnResponse::from(pb);
+        assert_eq!(txn.header.revision, 9);
+        assert!(txn.succeeded);
+        assert_eq!(txn.responses.len(), 4);
+
+        let TxnOpResponse::Put(put) = &txn.responses[0] else {
+            panic!("expected a put response, got {:?}", txn.responses[0]);
+        };
+        assert_eq!(
+            put.prev_kv
+                .as_ref()
+                .expect("the asked-for previous pair")
+                .value,
+            b"old".to_vec()
+        );
+        let TxnOpResponse::Get(get) = &txn.responses[1] else {
+            panic!("expected a get response, got {:?}", txn.responses[1]);
+        };
+        assert_eq!(get.kvs.len(), 1);
+        assert_eq!(get.count, 1);
+        let TxnOpResponse::Delete(delete) = &txn.responses[2] else {
+            panic!("expected a delete response, got {:?}", txn.responses[2]);
+        };
+        assert_eq!(delete.deleted, 1);
+        let TxnOpResponse::Txn(nested) = &txn.responses[3] else {
+            panic!("expected a nested response, got {:?}", txn.responses[3]);
+        };
+        // etcd attaches headers only to the top-level transaction.
+        assert_eq!(nested.header, ResponseHeader::default());
+        assert!(!nested.succeeded);
+        assert!(nested.responses.is_empty());
+    }
+
+    #[test]
+    fn txn_response_defaults_when_the_store_answers_without_details() {
+        let txn = TxnResponse::from(etcd_client::TxnResponse(PbTxnResponse::default()));
+        assert_eq!(txn.header, ResponseHeader::default());
+        assert!(!txn.succeeded);
+        assert!(txn.responses.is_empty());
     }
 
     #[test]

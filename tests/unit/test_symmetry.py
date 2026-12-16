@@ -60,7 +60,27 @@ def test_watch_subapis_expose_the_same_methods() -> None:
 
 def test_kv_subapis_expose_the_same_methods() -> None:
     assert _public_names(etcd3_rpy.Kv) == _public_names(etcd3_rpy.AsyncKv)
-    assert _public_names(etcd3_rpy.Kv) == {"put", "get", "get_range", "delete", "compact"}
+    assert _public_names(etcd3_rpy.Kv) == {
+        "put",
+        "get",
+        "get_range",
+        "delete",
+        "compact",
+        "txn",
+    }
+
+
+def test_txn_vocabulary_exposes_its_constructors() -> None:
+    assert _public_names(etcd3_rpy.Compare) == {
+        "value",
+        "version",
+        "create_revision",
+        "mod_revision",
+        "lease",
+    }
+    assert _public_names(etcd3_rpy.TxnOp) == {"put", "get", "delete", "txn"}
+    for cls in (etcd3_rpy.Compare, etcd3_rpy.TxnOp, etcd3_rpy.TxnResponse):
+        assert {"__eq__", "__repr__"} <= _members(cls)
 
 
 def test_streams_differ_only_in_the_protocol() -> None:
@@ -92,6 +112,7 @@ def test_operations_have_the_same_arguments() -> None:
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "get_range"),
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "delete"),
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "compact"),
+        (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "txn"),
         (etcd3_rpy.Watch, etcd3_rpy.AsyncWatch, "watch"),
     ):
         sync_params = list(inspect.signature(getattr(sync_cls, op)).parameters)
