@@ -15,7 +15,8 @@ use etcd_client;
 use etcd_client::Client as CrateClient;
 
 use crate::error::Error;
-use crate::model::{KeyValue, PutResponse};
+use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
+use crate::model::{CompactionResponse, DeleteResponse, GetResponse, KeyValue, PutResponse};
 use crate::process::ProcessGuard;
 use crate::stream::{CrateSource, EventStream, confirm};
 use crate::watch::WatchOptions;
@@ -55,35 +56,46 @@ impl Client {
 
     /// Store a key-value pair.
     ///
+    /// The options carry the lease to attach, the request for the
+    /// previous pair, and the flags keeping the stored value or lease.
+    ///
     /// # Errors
-    /// An empty key is an [`Error::InvalidArgument`] raised before anything
-    /// is sent; failures of etcd map per the error module.
+    /// An empty key or unusable options are an [`Error::InvalidArgument`]
+    /// raised before anything is sent; failures of etcd map per the error
+    /// module.
     pub async fn put(
         &self,
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
+        options: PutOptions,
     ) -> Result<PutResponse, Error> {
         let key = key.into();
+        let value = value.into();
         self.check_usable()?;
         if key.is_empty() {
             return Err(Error::InvalidArgument(
                 "the key must not be empty".to_string(),
             ));
         }
+        options.validate(&value)?;
         let mut kv = self.kv_client()?;
-        let response = kv.put(key, value, None).await?;
+        let response = kv.put(key, value, Some(options.to_crate())).await?;
         Ok(PutResponse::from(response))
     }
 
     /// Read one key, returning `None` when it does not exist.
     ///
-    /// A point read matches at most one pair; ranged reads arrive with the
-    /// KV sub-API change.
+    /// The options carry the revision to read as of and the serializable
+    /// flag; the range selectors belong to [`Client::get_range`].
     ///
     /// # Errors
-    /// An empty key is an [`Error::InvalidArgument`] raised before anything
-    /// is sent.
-    pub async fn get(&self, key: impl Into<Vec<u8>>) -> Result<Option<KeyValue>, Error> {
+    /// An empty key or unusable options are an [`Error::InvalidArgument`]
+    /// raised before anything is sent.
+    pub async fn get(
+        &self,
+        key: impl Into<Vec<u8>>,
+        options: GetOptions,
+    ) -> Result<Option<KeyValue>, Error> {
         let key = key.into();
         self.check_usable()?;
         if key.is_empty() {
@@ -91,9 +103,88 @@ impl Client {
                 "the key must not be empty".to_string(),
             ));
         }
+        if options.range_end.is_some() || options.prefix {
+            return Err(Error::InvalidArgument(
+                "`get` reads one key; the range selectors belong to `get_range`".to_string(),
+            ));
+        }
+        options.validate(&key)?;
         let mut kv = self.kv_client()?;
-        let response = kv.get(key, Some(etcd_client::GetOptions::new())).await?;
+        let response = kv.get(key, Some(options.to_crate())).await?;
         Ok(response.kvs().first().map(KeyValue::from))
+    }
+
+    /// Read a range of keys: one key, a half-open interval, or every key
+    /// with a prefix — the same selectors as a watch.
+    ///
+    /// # Errors
+    /// An empty key or unusable options are an [`Error::InvalidArgument`]
+    /// raised before anything is sent; failures of etcd map per the error
+    /// module.
+    pub async fn get_range(
+        &self,
+        key: impl Into<Vec<u8>>,
+        options: GetOptions,
+    ) -> Result<GetResponse, Error> {
+        let key = key.into();
+        self.check_usable()?;
+        if key.is_empty() {
+            return Err(Error::InvalidArgument(
+                "the key must not be empty".to_string(),
+            ));
+        }
+        options.validate(&key)?;
+        let mut kv = self.kv_client()?;
+        let response = kv.get(key, Some(options.to_crate())).await?;
+        Ok(GetResponse::from(response))
+    }
+
+    /// Delete one key or a range of keys — the same selectors as a read.
+    ///
+    /// Deleting a key that does not exist is not an error: the response
+    /// reports zero deletions.
+    ///
+    /// # Errors
+    /// An empty key or unusable options are an [`Error::InvalidArgument`]
+    /// raised before anything is sent.
+    pub async fn delete(
+        &self,
+        key: impl Into<Vec<u8>>,
+        options: DeleteOptions,
+    ) -> Result<DeleteResponse, Error> {
+        let key = key.into();
+        self.check_usable()?;
+        if key.is_empty() {
+            return Err(Error::InvalidArgument(
+                "the key must not be empty".to_string(),
+            ));
+        }
+        options.validate(&key)?;
+        let mut kv = self.kv_client()?;
+        let response = kv.delete(key, Some(options.to_crate())).await?;
+        Ok(DeleteResponse::from(response))
+    }
+
+    /// Compact the event history up to the revision (inclusive); reads at
+    /// earlier revisions stop working.
+    ///
+    /// # Errors
+    /// A revision below 1 is an [`Error::InvalidArgument`] raised before
+    /// anything is sent; failures of etcd map per the error module.
+    pub async fn compact(
+        &self,
+        revision: i64,
+        options: CompactionOptions,
+    ) -> Result<CompactionResponse, Error> {
+        self.check_usable()?;
+        if revision < 1 {
+            return Err(Error::InvalidArgument(
+                "compaction `revision` must be a positive revision".to_string(),
+            ));
+        }
+        let mut kv = self.kv_client()?;
+        let response = kv.compact(revision, Some(options.to_crate())).await?;
+        Ok(CompactionResponse::from(response))
     }
 
     /// Start a watch, confirmed by etcd.
@@ -178,6 +269,7 @@ impl Client {
 mod tests {
     use super::Client;
     use crate::error::Error;
+    use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
     use crate::process::ProcessGuard;
     use crate::watch::WatchOptions;
     use std::future::Future;
@@ -218,8 +310,10 @@ mod tests {
     async fn empty_key_is_invalid_argument_before_any_call() {
         let client = manual_client(ProcessGuard::new(), false);
         for err in [
-            expect_err(client.put(b"", b"v")).await,
-            expect_err(client.get(b"")).await,
+            expect_err(client.put(b"", b"v", PutOptions::default())).await,
+            expect_err(client.get(b"", GetOptions::default())).await,
+            expect_err(client.get_range(b"", GetOptions::default())).await,
+            expect_err(client.delete(b"", DeleteOptions::default())).await,
             expect_err(client.watch(b"", WatchOptions::default())).await,
         ] {
             assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
@@ -253,10 +347,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_put_options_are_invalid_arguments() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for options in [
+            PutOptions {
+                lease: -1,
+                ..Default::default()
+            },
+            PutOptions {
+                ignore_value: true,
+                ..Default::default()
+            },
+            PutOptions {
+                ignore_lease: true,
+                lease: 5,
+                ..Default::default()
+            },
+        ] {
+            let err = expect_err(client.put(b"key", b"v", options)).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+        // An empty value goes with ignore_value; the (absent) connection
+        // would be the next thing to fail, not the argument check.
+        let err = expect_err(client.put(
+            b"key",
+            b"",
+            PutOptions {
+                ignore_value: true,
+                ..Default::default()
+            },
+        ))
+        .await;
+        assert!(!matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn get_rejects_range_selectors() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for options in [
+            GetOptions {
+                range_end: Some(b"kez".to_vec()),
+                ..Default::default()
+            },
+            GetOptions {
+                prefix: true,
+                ..Default::default()
+            },
+        ] {
+            let err = expect_err(client.get(b"key", options)).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_read_options_are_invalid_arguments() {
+        let client = manual_client(ProcessGuard::new(), false);
+        let cases = [
+            GetOptions {
+                revision: Some(0),
+                ..Default::default()
+            },
+            GetOptions {
+                limit: Some(-1),
+                ..Default::default()
+            },
+            GetOptions {
+                min_mod_revision: Some(-1),
+                ..Default::default()
+            },
+            GetOptions {
+                max_create_revision: Some(-1),
+                ..Default::default()
+            },
+            // An empty range: the end does not exceed the key.
+            GetOptions {
+                range_end: Some(b"key".to_vec()),
+                ..Default::default()
+            },
+        ];
+        for options in cases {
+            let err = expect_err(client.get_range(b"key", options.clone())).await;
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "get_range: {err:?}"
+            );
+            let err = expect_err(client.get(b"key", options)).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "get: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_delete_options_are_invalid_arguments() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for options in [
+            DeleteOptions {
+                prefix: true,
+                range_end: Some(b"kez".to_vec()),
+                ..Default::default()
+            },
+            DeleteOptions {
+                range_end: Some(b"k".to_vec()),
+                ..Default::default()
+            },
+        ] {
+            let err = expect_err(client.delete(b"key", options)).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_compaction_revision_is_invalid_argument() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for revision in [0, -1] {
+            let err = expect_err(client.compact(revision, CompactionOptions::default())).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_forked_client_refuses_watch_too() {
         let client = manual_client(ProcessGuard::in_other_process(), false);
         let err = expect_err(client.watch(b"key", WatchOptions::default())).await;
         assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn forked_client_refuses_operations() {
+        let client = manual_client(ProcessGuard::in_other_process(), false);
+        for err in [
+            expect_err(client.get(b"k", GetOptions::default())).await,
+            expect_err(client.get_range(b"k", GetOptions::default())).await,
+            expect_err(client.delete(b"k", DeleteOptions::default())).await,
+            expect_err(client.compact(1, CompactionOptions::default())).await,
+        ] {
+            assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
+        }
     }
 
     #[tokio::test]
@@ -265,14 +490,14 @@ mod tests {
         client.close();
         // Idempotent.
         client.close();
-        let err = expect_err(client.get(b"k")).await;
-        assert!(matches!(err, Error::ClientClosed), "got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn forked_client_refuses_operations() {
-        let client = manual_client(ProcessGuard::in_other_process(), false);
-        let err = expect_err(client.get(b"k")).await;
-        assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
+        for err in [
+            expect_err(client.put(b"k", b"v", PutOptions::default())).await,
+            expect_err(client.get(b"k", GetOptions::default())).await,
+            expect_err(client.get_range(b"k", GetOptions::default())).await,
+            expect_err(client.delete(b"k", DeleteOptions::default())).await,
+            expect_err(client.compact(1, CompactionOptions::default())).await,
+        ] {
+            assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        }
     }
 }

@@ -8,6 +8,7 @@ use etcd_client;
 use etcd_client::WatchFilterType;
 
 use crate::error::Error;
+use crate::range::validate_range;
 
 /// The options of one watch: key or range or prefix, the starting
 /// revision, the previous pair in events, and server-side filters.
@@ -43,23 +44,7 @@ impl WatchOptions {
     /// # Errors
     /// [`Error::InvalidArgument`] before anything is sent to etcd.
     pub fn validate(&self, key: &[u8]) -> Result<(), Error> {
-        if self.prefix && self.range_end.is_some() {
-            return Err(Error::InvalidArgument(
-                "watch options `prefix` and `range_end` are mutually exclusive".to_string(),
-            ));
-        }
-        if let Some(end) = &self.range_end {
-            // The zero byte is the protocol's "all keys from the key".
-            if end.as_slice() != b"\x00" && end.as_slice() <= key {
-                return Err(Error::InvalidArgument(format!(
-                    "watch `range_end` must be lexicographically greater than the key \
-                     (or the zero byte for all keys from the key): \
-                     key {:?}, range_end {:?}",
-                    String::from_utf8_lossy(key),
-                    String::from_utf8_lossy(end),
-                )));
-            }
-        }
+        validate_range(key, self.range_end.as_deref(), self.prefix)?;
         if let Some(revision) = self.start_revision
             && revision < 1
         {

@@ -15,6 +15,7 @@ from etcd3_rpy import (
     EtcdWatchInterrupted,
     Event,
     KeyValue,
+    prefix_range_end,
 )
 
 
@@ -82,6 +83,50 @@ def follow_sync(endpoints: list[str], key: bytes, count: int) -> list[Event]:
     return events
 
 
+async def read_prefix_in_pages(
+    endpoints: list[str],
+    prefix: bytes,
+    page_size: int,
+) -> list[KeyValue]:
+    """Paged reading of a prefix: every page carries `more` and the count
+    of the whole range; the pages stay consistent on one revision."""
+    client = await AsyncClient.connect(endpoints)
+    items: list[KeyValue] = []
+    try:
+        key = prefix
+        end = prefix_range_end(prefix)
+        revision = 0
+        while True:
+            page = await client.kv.get_range(
+                key,
+                range_end=end,
+                limit=page_size,
+                revision=revision or None,
+                keys_only=True,
+            )
+            items.extend(page.kvs)
+            if not page.more or not page.kvs:
+                break
+            key = page.kvs[-1].key + b"\x00"
+        deleted = await client.kv.delete(key, prefix=False)
+        assert deleted.deleted >= 0
+        compaction = await client.kv.compact(page.header.revision)
+        assert compaction.header.revision >= 0
+    finally:
+        await client.close()
+    return items
+
+
+def read_prefix_in_pages_sync(endpoints: list[str], prefix: bytes) -> list[KeyValue]:
+    """The synchronous KV sub-API takes the same options."""
+    items: list[KeyValue] = []
+    with Client.connect(endpoints) as client:
+        page = client.kv.get_range(prefix, prefix=True, sort_order="DESCEND", limit=10)
+        items.extend(page.kvs)
+        assert page.count >= len(page.kvs)
+    return items
+
+
 def main() -> None:
     # The file is a type-checking fixture; running it only proves the
     # stubs install and import. No etcd is implied at these addresses.
@@ -90,6 +135,8 @@ def main() -> None:
         assert isinstance(value, bytes)
         asyncio.run(follow_with_resume(["http://127.0.0.1:2379"], b"typing/key", 0))
         follow_sync(["http://127.0.0.1:2379"], b"typing/key", 0)
+        asyncio.run(read_prefix_in_pages(["http://127.0.0.1:2379"], b"typing/", 10))
+        read_prefix_in_pages_sync(["http://127.0.0.1:2379"], b"typing/")
     except EtcdError:
         pass
 

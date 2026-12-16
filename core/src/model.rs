@@ -51,14 +51,72 @@ impl From<&etcd_client::ResponseHeader> for ResponseHeader {
     }
 }
 
-/// The response to a put.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The response to a put: the header, and the pair as it was before the
+/// put when the request asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutResponse {
     pub header: ResponseHeader,
+    pub prev_kv: Option<KeyValue>,
 }
 
 impl From<etcd_client::PutResponse> for PutResponse {
     fn from(resp: etcd_client::PutResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            prev_kv: resp.prev_key().map(KeyValue::from),
+        }
+    }
+}
+
+/// The response to a ranged read: the pairs matched, the number of keys in
+/// the range (independent of the limit and the revision filters), and
+/// whether keys remain beyond the limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetResponse {
+    pub header: ResponseHeader,
+    pub kvs: Vec<KeyValue>,
+    pub count: i64,
+    pub more: bool,
+}
+
+impl From<etcd_client::GetResponse> for GetResponse {
+    fn from(resp: etcd_client::GetResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            kvs: resp.kvs().iter().map(KeyValue::from).collect(),
+            count: resp.count(),
+            more: resp.more(),
+        }
+    }
+}
+
+/// The response to a delete: how many keys went away, and the removed
+/// pairs when the request asked for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteResponse {
+    pub header: ResponseHeader,
+    pub deleted: i64,
+    pub prev_kvs: Vec<KeyValue>,
+}
+
+impl From<etcd_client::DeleteResponse> for DeleteResponse {
+    fn from(resp: etcd_client::DeleteResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            deleted: resp.deleted(),
+            prev_kvs: resp.prev_kvs().iter().map(KeyValue::from).collect(),
+        }
+    }
+}
+
+/// The response to a compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionResponse {
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::CompactionResponse> for CompactionResponse {
+    fn from(resp: etcd_client::CompactionResponse) -> Self {
         Self {
             header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
         }
@@ -113,8 +171,14 @@ impl From<&etcd_client::Event> for Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, EventType, KeyValue, PutResponse, ResponseHeader};
-    use etcd_client::proto::{PbEvent, PbKeyValue, PbPutResponse, PbResponseHeader};
+    use super::{
+        CompactionResponse, DeleteResponse, Event, EventType, GetResponse, KeyValue, PutResponse,
+        ResponseHeader,
+    };
+    use etcd_client::proto::{
+        PbCompactionResponse, PbDeleteResponse, PbEvent, PbKeyValue, PbPutResponse,
+        PbRangeResponse, PbResponseHeader,
+    };
 
     fn pb_kv(key: &[u8], value: &[u8]) -> PbKeyValue {
         PbKeyValue {
@@ -168,6 +232,83 @@ mod tests {
         let resp = etcd_client::PutResponse(PbPutResponse::default());
         let put = PutResponse::from(resp);
         assert_eq!(put.header, ResponseHeader::default());
+        assert!(put.prev_kv.is_none());
+    }
+
+    #[test]
+    fn put_response_carries_the_previous_pair_when_present() {
+        let resp = etcd_client::PutResponse(PbPutResponse {
+            header: Some(PbResponseHeader {
+                revision: 9,
+                ..Default::default()
+            }),
+            prev_kv: Some(pb_kv(b"k", b"old")),
+        });
+        let put = PutResponse::from(resp);
+        assert_eq!(put.header.revision, 9);
+        assert_eq!(put.prev_kv.unwrap().value, b"old".to_vec());
+    }
+
+    #[test]
+    fn get_response_carries_pairs_count_and_more() {
+        let resp = GetResponse::from(etcd_client::GetResponse(PbRangeResponse {
+            header: Some(PbResponseHeader {
+                revision: 9,
+                ..Default::default()
+            }),
+            kvs: vec![pb_kv(b"k1", b"v1"), pb_kv(b"k2", b"v2")],
+            more: true,
+            count: 4,
+        }));
+        assert_eq!(resp.header.revision, 9);
+        assert_eq!(resp.kvs.len(), 2);
+        assert_eq!(resp.kvs[0].key, b"k1".to_vec());
+        assert_eq!(resp.kvs[1].key, b"k2".to_vec());
+        assert_eq!(resp.count, 4);
+        assert!(resp.more);
+    }
+
+    #[test]
+    fn empty_get_response_defaults_to_no_pairs() {
+        let resp = GetResponse::from(etcd_client::GetResponse(PbRangeResponse::default()));
+        assert_eq!(resp.header, ResponseHeader::default());
+        assert!(resp.kvs.is_empty());
+        assert_eq!(resp.count, 0);
+        assert!(!resp.more);
+    }
+
+    #[test]
+    fn delete_response_carries_the_count_and_previous_pairs() {
+        let resp = DeleteResponse::from(etcd_client::DeleteResponse(PbDeleteResponse {
+            header: Some(PbResponseHeader {
+                revision: 9,
+                ..Default::default()
+            }),
+            deleted: 2,
+            prev_kvs: vec![pb_kv(b"k1", b"v1"), pb_kv(b"k2", b"v2")],
+        }));
+        assert_eq!(resp.deleted, 2);
+        assert_eq!(resp.prev_kvs.len(), 2);
+        assert_eq!(resp.prev_kvs[1].value, b"v2".to_vec());
+    }
+
+    #[test]
+    fn delete_of_a_missing_key_reports_nothing_deleted() {
+        let resp = DeleteResponse::from(etcd_client::DeleteResponse(PbDeleteResponse::default()));
+        assert_eq!(resp.deleted, 0);
+        assert!(resp.prev_kvs.is_empty());
+    }
+
+    #[test]
+    fn compaction_response_carries_the_header_only() {
+        let resp =
+            CompactionResponse::from(etcd_client::CompactionResponse(PbCompactionResponse {
+                header: Some(PbResponseHeader {
+                    revision: 16,
+                    ..Default::default()
+                }),
+            }));
+        assert_eq!(resp.header.revision, 16);
     }
 
     #[test]

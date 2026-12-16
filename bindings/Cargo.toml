@@ -10,6 +10,13 @@ repository.workspace = true
 # rlib is needed by the stub_gen binary; maturin ships the cdylib.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Opt-in, as the PyO3 guides recommend: without it the Python symbols are
+# resolved from libpython, so `cargo test` and the stub generator can link
+# standalone. The wheel enables it (pyproject.toml) and resolves the
+# symbols from the interpreter process instead.
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
 etcd3-rpy-core = { path = "../core" }
 pyo3.workspace = true

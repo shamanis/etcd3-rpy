@@ -13,13 +13,17 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
     Client as Client,
     Watch as Watch,
     WatchStream as WatchStream,
+    CompactionResponse as CompactionResponse,
+    DeleteResponse as DeleteResponse,
     Event as Event,
+    GetResponse as GetResponse,
     KeyValue as KeyValue,
     Kv as Kv,
     PutResponse as PutResponse,
     ResponseHeader as ResponseHeader,
     RustPanic as RustPanic,
     configure as configure,
+    prefix_range_end as prefix_range_end,
     version as version,
 )
 from etcd3_rpy.exceptions import (
@@ -50,10 +54,15 @@ __all__ = [
     "AsyncWatchStream",
     "Watch",
     "WatchStream",
+    # kv helpers
+    "prefix_range_end",
     # data model
     "Event",
     "KeyValue",
     "PutResponse",
+    "GetResponse",
+    "DeleteResponse",
+    "CompactionResponse",
     "ResponseHeader",
     # errors
     "RustPanic",

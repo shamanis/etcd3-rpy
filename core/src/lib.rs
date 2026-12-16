@@ -8,8 +8,10 @@
 
 pub mod client;
 pub mod error;
+pub mod kv;
 pub mod model;
 pub mod process;
+mod range;
 pub mod stream;
 pub mod watch;
 

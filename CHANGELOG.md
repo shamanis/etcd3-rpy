@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- KV sub-API for both clients: `put` with keyword options `lease`,
+  `prev_kv`, `ignore_value` and `ignore_lease`; point `get` with
+  `revision` and `serializable`; `get_range` over a key, a range or a
+  prefix with `limit`, `revision`, sorting (`sort_order`, `sort_target`),
+  `serializable`, `keys_only`, `count_only` and the
+  `min`/`max` mod/create revision filters — the response carries `kvs`,
+  `count` and `more`; `delete` with the same selectors and `prev_kv`;
+  `compact` with `physical`. `prefix_range_end(prefix)` returns the end
+  of a prefix's range for paging. Bad arguments raise
+  `EtcdInvalidArgument` before anything is sent; refusals of etcd — a
+  missing lease, a compacted or future revision — raise
+  `EtcdRequestError` with the gRPC `code`. `PutResponse` gained
+  `prev_kv`, and `GetResponse`, `DeleteResponse`, `CompactionResponse`
+  are new.
+
 ### Fixed
 
 - A stream that already ended repeats its outcome on further reads
