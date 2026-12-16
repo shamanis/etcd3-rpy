@@ -14,7 +14,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use crate::bridge::future_into_py;
 use crate::kv::{AsyncKv, Kv};
 use crate::runtime::block_on_detached;
-use crate::watch::AsyncWatch;
+use crate::watch::{AsyncWatch, Watch};
 
 /// The async client.
 #[gen_stub_pyclass]
@@ -158,6 +158,12 @@ impl Client {
     #[getter]
     fn kv(&self) -> Kv {
         Kv::new(self.core.clone())
+    }
+
+    /// Watch operations.
+    #[getter]
+    fn watch(&self) -> Watch {
+        Watch::new(self.core.clone())
     }
 
     fn __enter__(&self) -> Self {

@@ -1,19 +1,22 @@
-//! The watch sub-API: a stream of events on one key, with Rust-side
-//! buffering and one bridge crossing per batch.
+//! The watch sub-API: a stream of events over a key, a range or a prefix,
+//! with Rust-side buffering and one bridge crossing per batch — async and
+//! sync twins with the same arguments.
 //!
 //! The fast path of `__anext__` pops the buffer natively; the slow path is
 //! a small Python coroutine (`etcd3_rpy._watch`) that waits for the
 //! wake-up on the bridge and pops only after the awaiting coroutine
 //! actually resumed. A cancelled wait therefore leaves every event in the
-//! buffer - the same contract as `asyncio.Queue.get()`.
+//! buffer - the same contract as `asyncio.Queue.get()`. The sync `next()`
+//! waits on the same primitives with the GIL released.
 
 use std::sync::Arc;
 
 use etcd3_rpy_core::client::Client as CoreClient;
 use etcd3_rpy_core::model::Event as CoreEvent;
 use etcd3_rpy_core::stream::{EventStream, Next as CoreNext};
+use etcd3_rpy_core::watch::WatchOptions as CoreOptions;
 use pyo3::conversion::IntoPyObject;
-use pyo3::exceptions::PyStopAsyncIteration;
+use pyo3::exceptions::{PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -21,6 +24,31 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use crate::bridge::future_into_py;
 use crate::convert::{Bytes, resolved};
 use crate::exceptions;
+use crate::runtime::block_on_detached;
+
+/// The keyword options of one watch, as Python passes them.
+#[derive(Default)]
+pub(crate) struct Options {
+    range_end: Option<Vec<u8>>,
+    prefix: bool,
+    start_revision: Option<i64>,
+    prev_kv: bool,
+    no_put: bool,
+    no_delete: bool,
+}
+
+impl Options {
+    fn into_core(self) -> CoreOptions {
+        CoreOptions {
+            range_end: self.range_end,
+            prefix: self.prefix,
+            start_revision: self.start_revision,
+            prev_kv: self.prev_kv,
+            no_put: self.no_put,
+            no_delete: self.no_delete,
+        }
+    }
+}
 
 /// One watch event.
 #[gen_stub_pyclass]
@@ -135,6 +163,19 @@ impl AsyncWatchStream {
         })
     }
 
+    /// The highest revision through which every matching change is already
+    /// received; may run ahead of what the consumer has processed.
+    #[getter]
+    fn revision(&self) -> i64 {
+        self.inner.revision()
+    }
+
+    /// The revision to resume a fresh watch from: `revision` plus one.
+    #[getter]
+    fn resume_revision(&self) -> i64 {
+        self.inner.resume_revision()
+    }
+
     fn __aiter__(&self) -> Self {
         self.clone()
     }
@@ -188,6 +229,87 @@ impl AsyncWatchStream {
     }
 }
 
+/// The Python-facing watch stream of the synchronous client.
+#[gen_stub_pyclass]
+#[pyclass]
+#[derive(Clone)]
+pub(crate) struct WatchStream {
+    inner: Arc<EventStream>,
+}
+
+impl WatchStream {
+    fn from_core(stream: EventStream) -> Self {
+        Self {
+            inner: Arc::new(stream),
+        }
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl WatchStream {
+    /// Stop the reader; later `next()` raises `StopIteration`.
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<()> {
+        let inner = self.inner.clone();
+        block_on_detached(py, async move {
+            inner.close().await;
+            Ok(())
+        })
+    }
+
+    /// The highest revision through which every matching change is already
+    /// received; may run ahead of what the consumer has processed.
+    #[getter]
+    fn revision(&self) -> i64 {
+        self.inner.revision()
+    }
+
+    /// The revision to resume a fresh watch from: `revision` plus one.
+    #[getter]
+    fn resume_revision(&self) -> i64 {
+        self.inner.resume_revision()
+    }
+
+    fn __iter__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Wait for the next event with the GIL released; `StopIteration` at
+    /// the end, the same errors as the async stream otherwise.
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, Event>> {
+        let inner = self.inner.clone();
+        match block_on_detached(py, async move {
+            loop {
+                match inner.try_next() {
+                    CoreNext::Event(event) => return Ok(Some(event)),
+                    CoreNext::Ended(None) => return Ok(None),
+                    CoreNext::Ended(Some(err)) => return Err(err),
+                    CoreNext::Pending => inner.wait_wake().await,
+                }
+            }
+        }) {
+            Ok(Some(event)) => Ok(Event::new(event).into_pyobject(py)?),
+            Ok(None) => Err(PyStopIteration::new_err(())),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn __enter__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Leaving the context closes the stream.
+    fn __exit__<'py>(
+        &self,
+        py: Python<'py>,
+        _exc_type: &Bound<'py, PyAny>,
+        _exc_value: &Bound<'py, PyAny>,
+        _traceback: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+}
+
 /// Watch operations of the async client.
 #[gen_stub_pyclass]
 #[pyclass]
@@ -201,19 +323,167 @@ impl AsyncWatch {
     }
 }
 
+/// Build the core options from the keyword arguments Python passed.
+fn options_from(
+    range_end: Option<Bytes>,
+    prefix: bool,
+    start_revision: Option<i64>,
+    prev_kv: bool,
+    no_put: bool,
+    no_delete: bool,
+) -> CoreOptions {
+    Options {
+        range_end: range_end.map(|bytes| bytes.0),
+        prefix,
+        start_revision,
+        prev_kv,
+        no_put,
+        no_delete,
+    }
+    .into_core()
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl AsyncWatch {
-    /// Start a watch on one key; resolves to a stream of events.
+    /// Start a watch, confirmed by etcd; resolves to a stream of events.
+    ///
+    /// The call returns only after etcd has confirmed the watcher: a
+    /// change made right after it is not missed. Options are keyword-only:
+    /// `range_end` (half-open `[key, range_end)`, the zero byte for all
+    /// keys from the key), `prefix`, `start_revision` (inclusive),
+    /// `prev_kv`, `no_put` and `no_delete`. When the connection breaks,
+    /// the stream raises `EtcdWatchInterrupted` with `resume_revision`.
+    // The flat argument list mirrors the Python keyword surface, which the
+    // pyo3 signature builds one argument at a time.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (key, *, range_end=None, prefix=false, start_revision=None,
+                        prev_kv=false, no_put=false, no_delete=false))]
     #[gen_stub(override_return_type(
         type_repr = "typing.Awaitable[AsyncWatchStream]",
         imports = ("typing"),
     ))]
-    fn watch<'py>(&self, py: Python<'py>, key: Bytes) -> PyResult<Bound<'py, PyAny>> {
+    fn watch<'py>(
+        &self,
+        py: Python<'py>,
+        key: Bytes,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.bytes]",
+            imports = ("typing", "builtins"),
+        ))]
+        range_end: Option<Bytes>,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        prefix: bool,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.int]",
+            imports = ("typing", "builtins"),
+        ))]
+        start_revision: Option<i64>,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        prev_kv: bool,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        no_put: bool,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        no_delete: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.core.clone();
+        let options = options_from(
+            range_end,
+            prefix,
+            start_revision,
+            prev_kv,
+            no_put,
+            no_delete,
+        );
         future_into_py(py, async move {
-            let stream = client.watch(key.0).await?;
+            let stream = client.watch(key.0, options).await?;
             Ok(AsyncWatchStream::from_core(stream))
+        })
+    }
+}
+
+/// Watch operations of the synchronous client.
+#[gen_stub_pyclass]
+#[pyclass]
+pub(crate) struct Watch {
+    core: Arc<CoreClient>,
+}
+
+impl Watch {
+    pub(crate) fn new(core: Arc<CoreClient>) -> Self {
+        Self { core }
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Watch {
+    /// Start a watch, confirmed by etcd; returns a blocking stream of
+    /// events with the same options as the async watch.
+    #[allow(clippy::too_many_arguments)] // mirrors the Python keyword surface
+    #[pyo3(signature = (key, *, range_end=None, prefix=false, start_revision=None,
+                        prev_kv=false, no_put=false, no_delete=false))]
+    fn watch<'py>(
+        &self,
+        py: Python<'py>,
+        key: Bytes,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.bytes]",
+            imports = ("typing", "builtins"),
+        ))]
+        range_end: Option<Bytes>,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        prefix: bool,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.int]",
+            imports = ("typing", "builtins"),
+        ))]
+        start_revision: Option<i64>,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        prev_kv: bool,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        no_put: bool,
+        #[gen_stub(override_type(
+            type_repr = "builtins.bool",
+            imports = ("builtins"),
+        ))]
+        no_delete: bool,
+    ) -> PyResult<WatchStream> {
+        let client = self.core.clone();
+        let options = options_from(
+            range_end,
+            prefix,
+            start_revision,
+            prev_kv,
+            no_put,
+            no_delete,
+        );
+        block_on_detached(py, async move {
+            client
+                .watch(key.0, options)
+                .await
+                .map(WatchStream::from_core)
         })
     }
 }
@@ -245,6 +515,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Event>()?;
     module.add_class::<AsyncWatch>()?;
     module.add_class::<AsyncWatchStream>()?;
+    module.add_class::<Watch>()?;
+    module.add_class::<WatchStream>()?;
     module.add_function(wrap_pyfunction!(_watch_take, module)?)?;
     module.add_function(wrap_pyfunction!(_watch_wake, module)?)?;
     Ok(())

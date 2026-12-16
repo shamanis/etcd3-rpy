@@ -17,7 +17,8 @@ use etcd_client::Client as CrateClient;
 use crate::error::Error;
 use crate::model::{KeyValue, PutResponse};
 use crate::process::ProcessGuard;
-use crate::stream::EventStream;
+use crate::stream::{CrateSource, EventStream, confirm};
+use crate::watch::WatchOptions;
 
 /// A connection to etcd.
 pub struct Client {
@@ -95,16 +96,27 @@ impl Client {
         Ok(response.kvs().first().map(KeyValue::from))
     }
 
-    /// Start a watch on one key.
+    /// Start a watch, confirmed by etcd.
     ///
-    /// The returned stream buffers events on the Rust side; the reader task
+    /// The call returns only after etcd has confirmed the watcher: a
+    /// change made right after it is not missed, and the failures of the
+    /// creation — etcd unreachable, the requested history already
+    /// compacted, the access denied — are the errors of this call. The
+    /// returned stream buffers events on the Rust side; the reader task
     /// runs on the current tokio runtime and never calls back into the
-    /// caller.
+    /// caller. When the connection breaks, the stream ends with
+    /// [`Error::WatchInterrupted`] carrying the revision to resume from;
+    /// the library never reconnects on its own.
     ///
     /// # Errors
-    /// An empty key is an [`Error::InvalidArgument`] raised before anything
-    /// is sent.
-    pub async fn watch(&self, key: impl Into<Vec<u8>>) -> Result<EventStream, Error> {
+    /// An empty key or unusable options are an [`Error::InvalidArgument`]
+    /// raised before anything is sent; failures of etcd map per the error
+    /// module.
+    pub async fn watch(
+        &self,
+        key: impl Into<Vec<u8>>,
+        options: WatchOptions,
+    ) -> Result<EventStream, Error> {
         let key = key.into();
         self.check_usable()?;
         if key.is_empty() {
@@ -112,11 +124,15 @@ impl Client {
                 "the key must not be empty".to_string(),
             ));
         }
+        options.validate(&key)?;
         let mut watch = self.watch_client()?;
-        let stream = watch
-            .watch(key, Some(etcd_client::WatchOptions::new()))
-            .await?;
-        Ok(EventStream::start(stream))
+        let crate_options = options.to_crate();
+        let crate_stream = watch.watch(key, Some(crate_options)).await?;
+        let confirmed = confirm(CrateSource(crate_stream), options.start_revision).await?;
+        let mut stream = EventStream::new(confirmed.base);
+        stream.prime(confirmed.events).await;
+        stream.spawn(confirmed.stream);
+        Ok(stream)
     }
 
     /// Close the client. Later operations return [`Error::ClientClosed`].
@@ -163,6 +179,7 @@ mod tests {
     use super::Client;
     use crate::error::Error;
     use crate::process::ProcessGuard;
+    use crate::watch::WatchOptions;
     use std::future::Future;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -203,10 +220,43 @@ mod tests {
         for err in [
             expect_err(client.put(b"", b"v")).await,
             expect_err(client.get(b"")).await,
-            expect_err(client.watch(b"")).await,
+            expect_err(client.watch(b"", WatchOptions::default())).await,
         ] {
             assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn unusable_watch_options_are_invalid_arguments() {
+        let client = manual_client(ProcessGuard::new(), false);
+        // Built by hand, so the checks run before anything touches the
+        // (absent) connection: the connection is not needed to reject them.
+        let cases = [
+            WatchOptions {
+                prefix: true,
+                range_end: Some(b"zz".to_vec()),
+                ..WatchOptions::default()
+            },
+            WatchOptions {
+                range_end: Some(b"key".to_vec()),
+                ..WatchOptions::default()
+            },
+            WatchOptions {
+                start_revision: Some(0),
+                ..WatchOptions::default()
+            },
+        ];
+        for options in cases {
+            let err = expect_err(client.watch(b"key", options)).await;
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forked_client_refuses_watch_too() {
+        let client = manual_client(ProcessGuard::in_other_process(), false);
+        let err = expect_err(client.watch(b"key", WatchOptions::default())).await;
+        assert!(matches!(err, Error::ForkedProcess), "got {err:?}");
     }
 
     #[tokio::test]

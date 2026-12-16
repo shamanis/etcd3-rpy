@@ -11,6 +11,8 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
     AsyncWatch as AsyncWatch,
     AsyncWatchStream as AsyncWatchStream,
     Client as Client,
+    Watch as Watch,
+    WatchStream as WatchStream,
     Event as Event,
     KeyValue as KeyValue,
     Kv as Kv,
@@ -22,6 +24,7 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
 )
 from etcd3_rpy.exceptions import (
     EtcdAuthFailed as EtcdAuthFailed,
+    EtcdCompacted as EtcdCompacted,
     EtcdError as EtcdError,
     EtcdInvalidArgument as EtcdInvalidArgument,
     EtcdRequestError as EtcdRequestError,
@@ -29,6 +32,8 @@ from etcd3_rpy.exceptions import (
     EtcdServerError as EtcdServerError,
     EtcdStatusError as EtcdStatusError,
     EtcdUnavailable as EtcdUnavailable,
+    EtcdWatchCancelled as EtcdWatchCancelled,
+    EtcdWatchInterrupted as EtcdWatchInterrupted,
 )
 
 __all__ = [
@@ -43,6 +48,8 @@ __all__ = [
     "Kv",
     "AsyncWatch",
     "AsyncWatchStream",
+    "Watch",
+    "WatchStream",
     # data model
     "Event",
     "KeyValue",
@@ -52,6 +59,9 @@ __all__ = [
     "RustPanic",
     "EtcdError",
     "EtcdUnavailable",
+    "EtcdWatchInterrupted",
+    "EtcdWatchCancelled",
+    "EtcdCompacted",
     "EtcdStatusError",
     "EtcdAuthFailed",
     "EtcdRequestError",

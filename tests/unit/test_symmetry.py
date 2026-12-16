@@ -1,61 +1,98 @@
 """The sync and async clients expose the same methods and arguments.
 
-The sync watch lands with the Watch change; until then `watch` is the one
-known asymmetry and the test keeps everything else in lockstep.
+Both clients carry `kv` and `watch`; both watch sub-APIs take the same
+keyword options, and both stream classes expose the revision properties.
+The differences are only the awaitability and the iterator protocol.
 """
 
 import inspect
 
 import etcd3_rpy
 
-KNOWN_ASYMMETRIES = {"watch"}  # sync watch arrives with the Watch change
-SYNC_SURFACE = {"connect", "close", "kv", "__repr__", "__enter__", "__exit__"}
-ASYNC_SURFACE = {
-    "connect",
-    "close",
-    "kv",
-    "__repr__",
-    "__aiter__",
-    "__aenter__",
-    "__aexit__",
-}
+WATCH_PARAMS = [
+    "key",
+    "range_end",
+    "prefix",
+    "start_revision",
+    "prev_kv",
+    "no_put",
+    "no_delete",
+]
 
 
-def _method_names(cls: type) -> set[str]:
+def _public_names(cls: type) -> set[str]:
     return {name for name, _ in inspect.getmembers(cls) if not name.startswith("_")}
 
 
-def _dunder_names(cls: type) -> set[str]:
-    return {
-        name
-        for name, _ in inspect.getmembers(cls)
-        if name.startswith("__") and name in (SYNC_SURFACE | ASYNC_SURFACE)
-    }
+def _members(cls: type) -> set[str]:
+    return {name for name, _ in inspect.getmembers(cls)}
 
 
-def test_clients_expose_the_same_common_methods() -> None:
-    sync = _method_names(etcd3_rpy.Client) | _dunder_names(etcd3_rpy.Client)
-    async_ = _method_names(etcd3_rpy.AsyncClient) | _dunder_names(etcd3_rpy.AsyncClient)
-    assert SYNC_SURFACE <= sync, f"the sync client misses: {sorted(SYNC_SURFACE - sync)}"
-    assert ASYNC_SURFACE <= async_, f"the async client misses: {sorted(ASYNC_SURFACE - async_)}"
-    assert sync <= SYNC_SURFACE | KNOWN_ASYMMETRIES, sorted(sync - SYNC_SURFACE)
-    assert async_ <= ASYNC_SURFACE | KNOWN_ASYMMETRIES, sorted(async_ - ASYNC_SURFACE)
+def test_clients_expose_the_same_public_methods() -> None:
+    assert _public_names(etcd3_rpy.Client) == _public_names(etcd3_rpy.AsyncClient)
+    assert _public_names(etcd3_rpy.Client) == {"connect", "close", "kv", "watch"}
+
+
+def test_clients_expose_their_protocol_dunders() -> None:
+    assert {"__repr__", "__enter__", "__exit__"} <= _members(etcd3_rpy.Client)
+    assert {
+        "__repr__",
+        "__aiter__",
+        "__aenter__",
+        "__aexit__",
+    } <= _members(etcd3_rpy.AsyncClient)
+
+
+def test_watch_subapis_expose_the_same_methods() -> None:
+    assert _public_names(etcd3_rpy.Watch) == _public_names(etcd3_rpy.AsyncWatch)
+    assert _public_names(etcd3_rpy.Watch) == {"watch"}
 
 
 def test_kv_subapis_expose_the_same_methods() -> None:
-    sync = _method_names(etcd3_rpy.Kv)
-    async_ = _method_names(etcd3_rpy.AsyncKv)
-    assert sync == async_ == {"put", "get"}, (sync, async_)
+    assert _public_names(etcd3_rpy.Kv) == _public_names(etcd3_rpy.AsyncKv)
+    assert _public_names(etcd3_rpy.Kv) == {"put", "get"}
+
+
+def test_streams_differ_only_in_the_protocol() -> None:
+    sync = _public_names(etcd3_rpy.WatchStream)
+    async_ = _public_names(etcd3_rpy.AsyncWatchStream)
+    assert sync == {"close", "revision", "resume_revision"}
+    assert async_ == {"aclose", "revision", "resume_revision"}
+    # The revision properties and the closing operation are the same idea
+    # under the sync/async names; nothing else may differ.
+    assert sync - {"close"} == async_ - {"aclose"}
+
+
+def test_streams_expose_their_protocol_dunders() -> None:
+    assert {"__iter__", "__next__", "__enter__", "__exit__"} <= _members(
+        etcd3_rpy.WatchStream
+    )
+    assert {
+        "__aiter__",
+        "__anext__",
+        "__aenter__",
+        "__aexit__",
+    } <= _members(etcd3_rpy.AsyncWatchStream)
 
 
 def test_operations_have_the_same_arguments() -> None:
     for sync_cls, async_cls, op in (
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "put"),
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "get"),
+        (etcd3_rpy.Watch, etcd3_rpy.AsyncWatch, "watch"),
     ):
         sync_params = list(inspect.signature(getattr(sync_cls, op)).parameters)
         async_params = list(inspect.signature(getattr(async_cls, op)).parameters)
         assert sync_params == async_params, (op, sync_params, async_params)
+
+
+def test_watch_takes_only_the_key_positionally() -> None:
+    for cls in (etcd3_rpy.Watch, etcd3_rpy.AsyncWatch):
+        parameters = inspect.signature(cls.watch).parameters
+        # The bound method reports `self` first.
+        assert list(parameters) == ["self", *WATCH_PARAMS], (cls, list(parameters))
+        for name in WATCH_PARAMS[1:]:
+            assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, name
 
 
 def test_client_connect_takes_endpoints() -> None:

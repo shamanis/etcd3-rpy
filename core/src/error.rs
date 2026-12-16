@@ -92,7 +92,7 @@ impl From<tonic::Code> for Code {
 }
 
 /// The error type of the core.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     /// A bad argument was passed to the library: fix the call, do not retry.
     #[error("invalid argument: {0}")]
@@ -127,6 +127,32 @@ pub enum Error {
     /// The client was closed and can no longer perform operations.
     #[error("the client is closed")]
     ClientClosed,
+
+    /// The watch stream was cut by the network or closed by etcd after it
+    /// was confirmed. The consumer resumes with a fresh watch starting at
+    /// `resume_revision`: every change after the last delivered one.
+    #[error("watch stream interrupted: {message} (resume from revision {resume_revision})")]
+    WatchInterrupted {
+        resume_revision: i64,
+        message: String,
+    },
+
+    /// etcd cancelled the watcher because the requested history is already
+    /// compacted — at creation, or later, when the watcher cannot keep up.
+    /// The caller must re-read the state; resuming with the same revision
+    /// would fail the same way.
+    #[error(
+        "watch compacted: etcd reported the minimum available revision \
+         {compact_revision}: {reason}"
+    )]
+    WatchCompacted {
+        compact_revision: i64,
+        reason: String,
+    },
+
+    /// etcd cancelled the watcher for a reason other than compaction.
+    #[error("watch cancelled by etcd: {reason}")]
+    WatchCancelled { reason: String },
 
     /// An internal invariant failed; this is a bug in the library.
     #[error("internal error: {0}")]
@@ -163,7 +189,41 @@ impl Error {
             Code::Ok => Error::Internal(format!("error status carries code OK: {message}")),
         }
     }
+
+    /// True when the error means the connection to etcd went away: the
+    /// transport class, or a status code tonic reports transport failures
+    /// under (observed: an h2 read error arrives as `UNKNOWN`), with the
+    /// message carrying a transport prefix. Verified against etcd 3.5:
+    /// stopping the server mid-watch yields `UNKNOWN` "h2 protocol error:
+    /// error reading a body from connection", while a fresh unary call
+    /// yields the plain `UNAVAILABLE` of a refused connection.
+    ///
+    /// Anything else — for example an oversized response frame reported as
+    /// `OUT_OF_RANGE` — ends the stream with its own error instead: a
+    /// resume would hit the same message again.
+    pub fn is_disconnect(&self) -> bool {
+        match self {
+            Error::Unavailable(_) => true,
+            Error::ServerFailed { code, message } => {
+                matches!(
+                    code,
+                    Code::Unknown | Code::Internal | Code::Unavailable | Code::DeadlineExceeded
+                ) && TRANSPORT_MESSAGE_PREFIXES
+                    .iter()
+                    .any(|prefix| message.starts_with(prefix))
+            }
+            _ => false,
+        }
+    }
 }
+
+/// Message prefixes tonic uses to describe transport-level failures.
+const TRANSPORT_MESSAGE_PREFIXES: [&str; 4] = [
+    "transport error",
+    "h2 protocol error",
+    "error reading a body from connection",
+    "connection error",
+];
 
 /// etcd encodes some access-control failures with codes that do not say
 /// "auth" (`etcdserver: user name is empty` arrives as `INVALID_ARGUMENT`),
@@ -252,6 +312,9 @@ mod tests {
                 Error::AuthFailed { .. } => "auth",
                 Error::RequestRejected { .. } => "request",
                 Error::ServerFailed { .. } => "server",
+                Error::WatchInterrupted { .. } => "watch_interrupted",
+                Error::WatchCompacted { .. } => "watch_compacted",
+                Error::WatchCancelled { .. } => "watch_cancelled",
                 Error::ForkedProcess | Error::ClientClosed => "runtime",
                 Error::Internal(_) => "internal",
             }
@@ -368,5 +431,108 @@ mod tests {
     fn library_state_errors_form_the_runtime_class() {
         assert_eq!(Error::ForkedProcess.kind(), "runtime");
         assert_eq!(Error::ClientClosed.kind(), "runtime");
+    }
+
+    #[test]
+    fn is_disconnect_matches_the_transport_shapes() {
+        // (error, is a disconnect?)
+        let table: [(Error, bool); 10] = [
+            // The transport class is always a disconnect.
+            (Error::Unavailable("tcp connect error".into()), true),
+            // tonic reports the h2 read failure as UNKNOWN with that text.
+            (
+                Error::ServerFailed {
+                    code: Code::Unknown,
+                    message: "h2 protocol error: error reading a body from connection".into(),
+                },
+                true,
+            ),
+            (
+                Error::ServerFailed {
+                    code: Code::Internal,
+                    message: "transport error".into(),
+                },
+                true,
+            ),
+            (
+                Error::ServerFailed {
+                    code: Code::DeadlineExceeded,
+                    message: "error reading a body from connection".into(),
+                },
+                true,
+            ),
+            (
+                Error::ServerFailed {
+                    code: Code::Unavailable,
+                    message: "transport error".into(),
+                },
+                true,
+            ),
+            // A server failure without a transport prefix is a real failure.
+            (
+                Error::ServerFailed {
+                    code: Code::Unknown,
+                    message: "etcdserver: something else".into(),
+                },
+                false,
+            ),
+            (
+                Error::ServerFailed {
+                    code: Code::DataLoss,
+                    message: "transport error".into(),
+                },
+                false,
+            ),
+            // A response over the decode limit is not a disconnect: a resume
+            // would hit the same frame.
+            (
+                Error::RequestRejected {
+                    code: Code::OutOfRange,
+                    message: "Received message larger than max".into(),
+                },
+                false,
+            ),
+            (
+                Error::WatchInterrupted {
+                    resume_revision: 1,
+                    message: "x".into(),
+                },
+                false,
+            ),
+            (Error::ClientClosed, false),
+        ];
+        for (err, expected) in table {
+            assert_eq!(err.is_disconnect(), expected, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn watch_outcomes_carry_their_data_and_clone() {
+        let interrupted = Error::WatchInterrupted {
+            resume_revision: 42,
+            message: "gone".into(),
+        };
+        let again = interrupted.clone();
+        match again {
+            Error::WatchInterrupted {
+                resume_revision,
+                message,
+            } => {
+                assert_eq!(resume_revision, 42);
+                assert_eq!(message, "gone");
+                assert!(interrupted.to_string().contains("42"));
+            }
+            other => panic!("unexpected classification: {other:?}"),
+        }
+        let compacted = Error::WatchCompacted {
+            compact_revision: 30,
+            reason: "etcdserver: mvcc: required revision has been compacted".into(),
+        };
+        assert_eq!(compacted.kind(), "watch_compacted");
+        assert!(compacted.to_string().contains("30"));
+        let cancelled = Error::WatchCancelled {
+            reason: "no reason given".into(),
+        };
+        assert_eq!(cancelled.kind(), "watch_cancelled");
     }
 }

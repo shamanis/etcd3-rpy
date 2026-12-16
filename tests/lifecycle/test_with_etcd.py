@@ -70,3 +70,7 @@ def test_l08b_fork_sync_child_fails_fast(clean_run, etcd_env) -> None:
 
 def test_l08c_fresh_sync_client_works_in_the_child(clean_run, etcd_env) -> None:
     clean_run("l08c_fork_fresh_sync.py")
+
+
+def test_l12_exit_with_blocked_sync_next(clean_run, etcd_env) -> None:
+    clean_run("l12_sync_watch_exit.py")

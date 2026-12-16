@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A stream that already ended repeats its outcome on further reads
+  instead of never finishing.
+
 ### Added
 
+- Watch sub-API: streams over a key, a range or a prefix with keyword
+  options `range_end`, `prefix`, `start_revision`, `prev_kv`, `no_put`
+  and `no_delete`, for both clients. `watch` returns only after etcd
+  confirms the watcher. A break ends the stream with
+  `EtcdWatchInterrupted` carrying `resume_revision` (a subclass of
+  `EtcdUnavailable`); etcd cancellations raise `EtcdWatchCancelled`, and
+  compaction raises `EtcdCompacted` (a subclass of it) with
+  `compact_revision`. Streams expose `revision` and `resume_revision`.
+  The library never reconnects on its own.
 - Async client (`AsyncClient`) and synchronous client (`Client`) with
   `put` and point `get` on the KV sub-API, and a watch stream on one key.
 - Typed error hierarchy rooted at `EtcdError`: network, authentication,
