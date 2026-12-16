@@ -49,6 +49,10 @@ True
 30
 >>> isinstance(compacted, EtcdWatchCancelled)
 True
+>>> from etcd3_rpy.exceptions import EtcdLeaseExpired
+>>> expired = EtcdLeaseExpired("NOT_FOUND", "etcdserver: requested lease not found")
+>>> expired.code, isinstance(expired, EtcdRequestError)
+('NOT_FOUND', True)
 """
 
 __all__ = [
@@ -56,6 +60,7 @@ __all__ = [
     "EtcdCompacted",
     "EtcdError",
     "EtcdInvalidArgument",
+    "EtcdLeaseExpired",
     "EtcdRequestError",
     "EtcdRuntimeError",
     "EtcdServerError",
@@ -110,6 +115,20 @@ class EtcdRequestError(EtcdStatusError):
     The request was well-formed but rejected — for example a wrong
     argument value inside a key range or a resource limit hit. Changing
     the request, not waiting, is the remedy.
+    """
+
+
+class EtcdLeaseExpired(EtcdRequestError):
+    """The lease is gone: it expired or was revoked, and etcd refused the
+    request because of it.
+
+    Raised when a ``put``, a transaction operation or a ``revoke`` names a
+    lease etcd no longer knows (code ``NOT_FOUND``), and when a keep-alive
+    stream or a ``refresh`` learns that the lease is gone. A holder of a
+    lease stops on this one: the lock or registration it protected must be
+    re-acquired, not retried. It is a subclass of :class:`EtcdRequestError`,
+    so handlers of status errors still catch it, and ``code`` is always
+    ``"NOT_FOUND"``.
     """
 
 

@@ -69,3 +69,29 @@ pub(crate) fn resolved<'py>(py: Python<'py>, next: CoreNext) -> PyResult<Bound<'
     }
     Ok(future)
 }
+
+/// Turn a finished outcome into an already-resolved asyncio future: the
+/// value resolves the future, an error becomes its exception. The fast
+/// path of the keep-alive `__anext__`.
+pub(crate) fn resolved_result<'py, T>(
+    py: Python<'py>,
+    result: PyResult<T>,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    T: pyo3::conversion::IntoPyObject<'py>,
+{
+    let loop_ = py
+        .import("asyncio")?
+        .call_method0(intern!(py, "get_running_loop"))?;
+    let future = loop_.call_method0(intern!(py, "create_future"))?;
+    match result {
+        Ok(value) => {
+            let value = value.into_py_any(py)?;
+            future.call_method1(intern!(py, "set_result"), (value,))?;
+        }
+        Err(err) => {
+            future.call_method1(intern!(py, "set_exception"), (err.value(py),))?;
+        }
+    }
+    Ok(future)
+}

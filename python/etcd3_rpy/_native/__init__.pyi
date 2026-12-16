@@ -5,7 +5,9 @@ import builtins
 import typing
 __all__ = [
     "AsyncClient",
+    "AsyncKeepAliveStream",
     "AsyncKv",
+    "AsyncLease",
     "AsyncWatch",
     "AsyncWatchStream",
     "Client",
@@ -14,8 +16,14 @@ __all__ = [
     "DeleteResponse",
     "Event",
     "GetResponse",
+    "KeepAliveStream",
     "KeyValue",
     "Kv",
+    "Lease",
+    "LeaseGrantResponse",
+    "LeaseKeepAliveResponse",
+    "LeaseRevokeResponse",
+    "LeaseTimeToLiveResponse",
     "PutResponse",
     "ResponseHeader",
     "TxnOp",
@@ -42,6 +50,11 @@ class AsyncClient:
         r"""
         Watch operations.
         """
+    @property
+    def lease(self) -> AsyncLease:
+        r"""
+        Lease operations.
+        """
     @classmethod
     def connect(cls, endpoints: typing.Sequence[builtins.str]) -> typing.Awaitable[AsyncClient]:
         r"""
@@ -64,6 +77,29 @@ class AsyncClient:
         Leaving the context closes the client.
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class AsyncKeepAliveStream:
+    r"""
+    The Python-facing renewal stream of the async client.
+    """
+    @property
+    def id(self) -> builtins.int:
+        r"""
+        The lease the stream renews.
+        """
+    def aclose(self) -> typing.Awaitable[None]:
+        r"""
+        Stop the renewal; later `__anext__` raises `StopAsyncIteration`.
+        Without renewals the lease expires after its TTL.
+        """
+    def __aiter__(self) -> AsyncKeepAliveStream: ...
+    def __anext__(self) -> typing.Awaitable[LeaseKeepAliveResponse]: ...
+    def __aenter__(self) -> typing.Awaitable[AsyncKeepAliveStream]: ...
+    def __aexit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> typing.Awaitable[None]:
+        r"""
+        Leaving the context stops the renewal.
+        """
 
 @typing.final
 class AsyncKv:
@@ -111,6 +147,45 @@ class AsyncKv:
         of `Compare` and `TxnOp` objects. Every comparison must hold for
         the `success` list to apply, otherwise the `failure` list applies;
         the branch runs atomically, all of it or none of it.
+        """
+
+@typing.final
+class AsyncLease:
+    r"""
+    Lease operations of the async client.
+    """
+    def grant(self, ttl: builtins.int, *, lease_id: builtins.int = 0) -> typing.Awaitable[LeaseGrantResponse]:
+        r"""
+        Grant a lease that expires after `ttl` seconds without a renewal;
+        `lease_id` (0 lets etcd pick one) requests a concrete identifier.
+        The answer's `ttl` is what etcd chose — never below its minimum.
+        """
+    def revoke(self, id: builtins.int) -> typing.Awaitable[LeaseRevokeResponse]:
+        r"""
+        Revoke the lease: every key attached to it is deleted. A lease
+        that is already gone raises `EtcdLeaseExpired`.
+        """
+    def time_to_live(self, id: builtins.int, *, keys: builtins.bool = False) -> typing.Awaitable[typing.Optional[LeaseTimeToLiveResponse]]:
+        r"""
+        Read the lease's remaining `ttl`, the `granted_ttl` and — with
+        `keys=True` — the attached `keys`. `None` when the lease is gone.
+        """
+    def leases(self) -> typing.Awaitable[builtins.list[builtins.int]]:
+        r"""
+        The identifiers of every lease alive on etcd.
+        """
+    def refresh(self, id: builtins.int) -> typing.Awaitable[LeaseKeepAliveResponse]:
+        r"""
+        Renew the lease once: the remaining time is back at the granted
+        TTL. A gone lease raises `EtcdLeaseExpired`.
+        """
+    def keep_alive(self, id: builtins.int, *, interval: typing.Optional[builtins.float] = None) -> typing.Awaitable[AsyncKeepAliveStream]:
+        r"""
+        Open a renewal stream: returns only after etcd confirmed a renewal;
+        a Rust task renews every `interval` seconds — by default a third of
+        the TTL — without touching Python. Closing the stream (or dropping
+        the last reference) stops the renewal; a lost lease ends the stream
+        with `EtcdLeaseExpired`, a lost connection with `EtcdUnavailable`.
         """
 
 @typing.final
@@ -170,6 +245,11 @@ class Client:
     def watch(self) -> Watch:
         r"""
         Watch operations.
+        """
+    @property
+    def lease(self) -> Lease:
+        r"""
+        Lease operations.
         """
     @classmethod
     def connect(cls, endpoints: typing.Sequence[builtins.str]) -> Client:
@@ -311,6 +391,32 @@ class GetResponse:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class KeepAliveStream:
+    r"""
+    The Python-facing renewal stream of the synchronous client.
+    """
+    @property
+    def id(self) -> builtins.int:
+        r"""
+        The lease the stream renews.
+        """
+    def close(self) -> None:
+        r"""
+        Stop the renewal; later `next()` raises `StopIteration`.
+        """
+    def __iter__(self) -> KeepAliveStream: ...
+    def __next__(self) -> LeaseKeepAliveResponse:
+        r"""
+        Wait for the next renewal with the GIL released; `StopIteration` at
+        the end, the same errors as the async stream otherwise.
+        """
+    def __enter__(self) -> KeepAliveStream: ...
+    def __exit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> None:
+        r"""
+        Leaving the context stops the renewal.
+        """
+
+@typing.final
 class KeyValue:
     r"""
     One key-value pair as stored by etcd.
@@ -360,6 +466,112 @@ class Kv:
         r"""
         Run one transaction with the same arguments as the async txn.
         """
+
+@typing.final
+class Lease:
+    r"""
+    Lease operations of the synchronous client.
+    """
+    def grant(self, ttl: builtins.int, *, lease_id: builtins.int = 0) -> LeaseGrantResponse:
+        r"""
+        Grant a lease with the same arguments as the async grant.
+        """
+    def revoke(self, id: builtins.int) -> LeaseRevokeResponse:
+        r"""
+        Revoke with the same arguments as the async revoke.
+        """
+    def time_to_live(self, id: builtins.int, *, keys: builtins.bool = False) -> typing.Optional[LeaseTimeToLiveResponse]:
+        r"""
+        Read the state with the same arguments as the async query.
+        """
+    def leases(self) -> builtins.list[builtins.int]:
+        r"""
+        List the leases with the same result as the async listing.
+        """
+    def refresh(self, id: builtins.int) -> LeaseKeepAliveResponse:
+        r"""
+        Renew once with the same arguments as the async refresh.
+        """
+    def keep_alive(self, id: builtins.int, *, interval: typing.Optional[builtins.float] = None) -> KeepAliveStream:
+        r"""
+        Open a renewal stream with the same arguments as the async call.
+        """
+
+@typing.final
+class LeaseGrantResponse:
+    r"""
+    The response to a grant.
+    """
+    @property
+    def id(self) -> builtins.int:
+        r"""
+        The identifier to attach keys with.
+        """
+    @property
+    def ttl(self) -> builtins.int:
+        r"""
+        The TTL etcd chose; never below its minimum.
+        """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class LeaseKeepAliveResponse:
+    r"""
+    One confirmed renewal.
+    """
+    @property
+    def id(self) -> builtins.int: ...
+    @property
+    def ttl(self) -> builtins.int:
+        r"""
+        The TTL the lease was renewed to.
+        """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class LeaseRevokeResponse:
+    r"""
+    The response to a revoke: the attached keys are already deleted.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class LeaseTimeToLiveResponse:
+    r"""
+    The state of a lease: the remaining TTL, the granted one, and the keys
+    attached when the query asked for them.
+    """
+    @property
+    def id(self) -> builtins.int: ...
+    @property
+    def ttl(self) -> builtins.int:
+        r"""
+        The remaining TTL in seconds.
+        """
+    @property
+    def granted_ttl(self) -> builtins.int:
+        r"""
+        The TTL the lease was granted with.
+        """
+    @property
+    def keys(self) -> builtins.list[builtins.bytes]:
+        r"""
+        The keys attached to the lease; empty unless the query asked for
+        them.
+        """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class PutResponse:

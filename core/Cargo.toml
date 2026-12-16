@@ -30,9 +30,10 @@ thiserror = "2"
 criterion.workspace = true
 # Only for tests: building an `InvalidUri` value to cover its mapping.
 http = "1"
-# rt-multi-thread/macros drive #[tokio::test]; core's own tokio dependency
-# carries the features the stream needs.
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# rt-multi-thread/macros drive #[tokio::test]; test-util drives
+# #[tokio::test(start_paused = true)] for the renewal-schedule tests; core's
+# own tokio dependency carries the features the stream needs.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 
 [[bench]]
 name = "conversions"

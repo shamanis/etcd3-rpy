@@ -7,17 +7,22 @@ This file is part of the mypy run in `make ci`; a stub that loses a type
 import asyncio
 from etcd3_rpy import (
     AsyncClient,
+    AsyncKeepAliveStream,
     AsyncWatchStream,
     Client,
     Compare,
     DeleteResponse,
     EtcdCompacted,
     EtcdError,
+    EtcdLeaseExpired,
     EtcdWatchCancelled,
     EtcdWatchInterrupted,
     Event,
     GetResponse,
     KeyValue,
+    LeaseGrantResponse,
+    LeaseKeepAliveResponse,
+    LeaseTimeToLiveResponse,
     PutResponse,
     TxnOp,
     TxnResponse,
@@ -177,6 +182,63 @@ def transact_sync(endpoints: list[str], key: bytes) -> bool:
         return response.succeeded
 
 
+async def hold_registration_alive(
+    endpoints: list[str], key: bytes, value: bytes
+) -> LeaseTimeToLiveResponse:
+    """A registration with a lease: grant, attach, renew in the background,
+    stop on a lost lease."""
+    client = await AsyncClient.connect(endpoints)
+    try:
+        grant: LeaseGrantResponse = await client.lease.grant(60)
+        await client.kv.put(key, value, lease=grant.id)
+        state = await client.lease.time_to_live(grant.id, keys=True)
+        if state is None:
+            raise EtcdLeaseExpired("NOT_FOUND", "the lease is already gone")
+        assert state.granted_ttl >= state.ttl - 1
+        assert isinstance(state.keys, list)
+        renewals: list[LeaseKeepAliveResponse] = []
+        stream: AsyncKeepAliveStream = await client.lease.keep_alive(grant.id)
+        try:
+            async for renewal in stream:
+                renewals.append(renewal)
+                if len(renewals) >= 2:
+                    break
+            await client.lease.refresh(grant.id)
+        except EtcdLeaseExpired as exc:
+            # etcd reports the lease as gone; the registration must be
+            # re-acquired, not retried.
+            assert exc.code == "NOT_FOUND"
+        finally:
+            await stream.aclose()
+        gone: LeaseTimeToLiveResponse | None = await client.lease.time_to_live(
+            grant.id, keys=False
+        )
+        if gone is not None:
+            await client.lease.revoke(grant.id)
+        assert state.ttl >= 0
+        return state
+    finally:
+        await client.close()
+
+
+def hold_registration_alive_sync(endpoints: list[str], key: bytes) -> bool:
+    """The synchronous lease sub-API takes the same arguments."""
+    with Client.connect(endpoints) as client:
+        grant = client.lease.grant(60)
+        stream = client.lease.keep_alive(grant.id, interval=10.0)
+        renewed: bool = False
+        try:
+            for renewal in stream:
+                assert renewal.id == grant.id
+                renewed = True
+                break
+        except EtcdLeaseExpired:
+            renewed = False
+        finally:
+            stream.close()
+        return renewed
+
+
 def main() -> None:
     # The file is a type-checking fixture; running it only proves the
     # stubs install and import. No etcd is implied at these addresses.
@@ -189,6 +251,10 @@ def main() -> None:
         read_prefix_in_pages_sync(["http://127.0.0.1:2379"], b"typing/")
         asyncio.run(transact(["http://127.0.0.1:2379"], b"typing/txn"))
         transact_sync(["http://127.0.0.1:2379"], b"typing/txn")
+        asyncio.run(
+            hold_registration_alive(["http://127.0.0.1:2379"], b"typing/lease", b"v")
+        )
+        hold_registration_alive_sync(["http://127.0.0.1:2379"], b"typing/lease")
     except EtcdError:
         pass
 

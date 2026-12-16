@@ -13,6 +13,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::bridge::future_into_py;
 use crate::kv::{AsyncKv, Kv};
+use crate::lease::{AsyncLease, Lease};
 use crate::runtime::block_on_detached;
 use crate::watch::{AsyncWatch, Watch};
 
@@ -76,6 +77,12 @@ impl AsyncClient {
     #[getter]
     fn watch(&self) -> AsyncWatch {
         AsyncWatch::new(self.core.clone())
+    }
+
+    /// Lease operations.
+    #[getter]
+    fn lease(&self) -> AsyncLease {
+        AsyncLease::new(self.core.clone())
     }
 
     fn __aiter__(&self) -> Self {
@@ -164,6 +171,12 @@ impl Client {
     #[getter]
     fn watch(&self) -> Watch {
         Watch::new(self.core.clone())
+    }
+
+    /// Lease operations.
+    #[getter]
+    fn lease(&self) -> Lease {
+        Lease::new(self.core.clone())
     }
 
     fn __enter__(&self) -> Self {

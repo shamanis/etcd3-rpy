@@ -1,16 +1,18 @@
-//! The event stream: a reader task that never touches Python, a bounded
-//! buffer, and supervision that guarantees the consumer always terminates.
+//! The streams: a reader task that never touches Python, a bounded buffer,
+//! and supervision that guarantees the consumer always terminates.
 //!
-//! The reader polls the client's watch stream, converts responses into
-//! model events and appends them to the buffer, releasing one wake-up token
-//! per batch, and keeps `delivered_through` — the highest revision through
-//! which the stream received every matching change. The consumer pops the
-//! buffer synchronously and, when it is empty, awaits the token. A
-//! supervisor watches the reader: whatever way the reader ends — clean end,
-//! error, or panic — exactly one terminal item lands in the buffer, so the
-//! consumer never waits forever. The terminal outcome also sticks in the
-//! shared state: once the stream is over, every further check repeats the
-//! same outcome instead of reporting an empty buffer.
+//! [`StreamCore`] is the machinery both streams share: the buffer, the wake
+//! channel, the sticky terminal outcome and the reader/supervisor task
+//! pair. Over it, [`EventStream`] delivers watch events (with delivery
+//! permits as back pressure and a delivered-revision counter) and
+//! [`KeepAliveStream`] delivers lease renewals (renewing on a timer, so
+//! the buffer never gates the lease's life). The consumer pops the buffer
+//! synchronously and, when it is empty, awaits the token. A supervisor
+//! watches the reader: whatever way the reader ends — clean end, error, or
+//! panic — exactly one terminal item lands in the buffer, so the consumer
+//! never waits forever. The terminal outcome also sticks in the core:
+//! once the stream is over, every further check repeats the same outcome
+//! instead of reporting an empty buffer.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -21,11 +23,17 @@ use etcd_client;
 use etcd_client::WatchStream as CrateStream;
 
 use crate::error::Error;
-use crate::model::Event;
+use crate::model::{Event, LeaseKeepAliveResponse};
 
-/// How many events may sit in the buffer: the reader stops reading the wire
-/// when the limit is reached and resumes as the consumer drains.
+/// How many events may sit in the watch buffer: the reader stops reading
+/// the wire when the limit is reached and resumes as the consumer drains.
 pub const BUFFER_LIMIT: usize = 4096;
+
+/// How many renewal answers may sit in the keep-alive buffer. Unlike the
+/// watch buffer this one never gates its reader: unread answers are
+/// evicted oldest-first, because a lease must keep being renewed whether
+/// or not anybody reads about it.
+pub const KEEP_ALIVE_BUFFER_LIMIT: usize = 4096;
 
 /// How long closing may take before the waiter gives up. Aborting the
 /// reader finishes promptly; the bound only guards against a stuck join.
@@ -34,14 +42,285 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The reason text for a cancellation etcd sent without one.
 const EMPTY_CANCEL_REASON: &str = "etcd cancelled the watcher without a reason";
 
-/// One item handed from the reader towards the consumer. An event carries
-/// its buffer permit: the permit lives while the event sits in the buffer
-/// and is released when the consumer pops it — that is the back pressure.
+/// One item of a stream buffer, as the reader and the supervisor produce
+/// and the consumer consumes. The trait lets [`StreamCore`] serve both
+/// kinds of stream without knowing their item shapes.
+pub(crate) trait BufferItem: Send + 'static {
+    /// True when the item ends the stream.
+    fn is_terminal(&self) -> bool;
+
+    /// The failure a terminal item carries; `None` for a clean end.
+    fn terminal_error(&self) -> Option<Error>;
+
+    /// Build the terminal item of a failure.
+    fn failed(err: Error) -> Self;
+
+    /// Build the clean-end terminal item.
+    fn ended() -> Self;
+}
+
+/// What [`StreamCore::try_pop`] found in the buffer.
+#[derive(Debug)]
+pub enum Popped<T> {
+    /// A live item; never a terminal one — those come back as [`Popped::Ended`].
+    Item(T),
+    /// The stream has terminated; the error, when present, is the reason.
+    Ended(Option<Error>),
+    /// The buffer is empty and the stream is live: await the wake-up.
+    Pending,
+}
+
+/// The machinery two streams share: the buffer, the wake channel, the
+/// sticky terminal outcome and the task pair. Everything is interior
+/// mutable, so one instance is shared as `Arc` between the tasks and the
+/// consumer.
+pub(crate) struct StreamCore<T> {
+    buffer: Mutex<VecDeque<T>>,
+    /// The terminal outcome, recorded once and repeated afterwards:
+    /// `None` inside the outer option while the stream is live, `Some(None)`
+    /// for a clean end and `Some(Some(error))` for a failure.
+    terminal: Mutex<Option<Option<Error>>>,
+    /// The sender half of the wake channel, held until the reader spawns.
+    wake_tx: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+    wake_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>,
+    tasks: Mutex<Option<Tasks>>,
+    closed: AtomicBool,
+}
+
+/// The reader handles: absent until the reader tasks are spawned.
+struct Tasks {
+    inner_abort: tokio::task::AbortHandle,
+    outer_abort: tokio::task::AbortHandle,
+    join: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl<T: BufferItem> StreamCore<T> {
+    pub(crate) fn new() -> Self {
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(1);
+        Self {
+            buffer: Mutex::new(VecDeque::new()),
+            terminal: Mutex::new(None),
+            wake_tx: Mutex::new(Some(wake_tx)),
+            wake_rx: Arc::new(tokio::sync::Mutex::new(wake_rx)),
+            tasks: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Record the terminal outcome if it is not recorded yet; the first
+    /// outcome wins. Readers record before pushing the terminal item, so
+    /// the outcome is visible even if the consumer never pops it.
+    pub(crate) fn record_outcome(&self, err: Option<Error>) {
+        let mut terminal = self.terminal.lock().unwrap();
+        if terminal.is_none() {
+            *terminal = Some(err);
+        }
+    }
+
+    /// Append a live item and wake the consumer.
+    pub(crate) fn push(&self, item: T) {
+        self.buffer.lock().unwrap().push_back(item);
+        self.wake();
+    }
+
+    /// Append a live item, evicting the oldest live one when the buffer is
+    /// full. Terminal items are never evicted and never displace anything:
+    /// a reader pushes them once and stops.
+    pub(crate) fn push_evicting(&self, item: T, limit: usize) {
+        {
+            let mut buffer = self.buffer.lock().unwrap();
+            if buffer.len() >= limit
+                && let Some(oldest) = buffer.iter().position(|item| !item.is_terminal())
+            {
+                buffer.remove(oldest);
+            }
+            buffer.push_back(item);
+        }
+        self.wake();
+    }
+
+    /// True when a terminal item already sits in the buffer or the outcome
+    /// is recorded.
+    fn has_terminal(&self) -> bool {
+        if self.terminal.lock().unwrap().is_some() {
+            return true;
+        }
+        self.buffer
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item.is_terminal())
+    }
+
+    fn wake(&self) {
+        if let Some(wake_tx) = self.wake_tx.lock().unwrap().as_ref() {
+            let _ = wake_tx.try_send(());
+        }
+    }
+
+    /// Pop the next buffered item without waiting. A terminal item records
+    /// its outcome and comes back as [`Popped::Ended`]; when the buffer is
+    /// empty, the recorded outcome repeats — that is what keeps a re-check
+    /// from spinning.
+    pub(crate) fn try_pop(&self) -> Popped<T> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Popped::Ended(None);
+        }
+        match self.buffer.lock().unwrap().pop_front() {
+            Some(item) if item.is_terminal() => {
+                let err = item.terminal_error();
+                self.record_outcome(err.clone());
+                Popped::Ended(err)
+            }
+            Some(item) => Popped::Item(item),
+            None => match self.terminal.lock().unwrap().clone() {
+                Some(outcome) => Popped::Ended(outcome),
+                None => Popped::Pending,
+            },
+        }
+    }
+
+    /// Wait until the reader reports fresh data or terminates. Returns at
+    /// once when the reader is already gone: the terminal item is then
+    /// waiting in the buffer.
+    pub(crate) async fn wait_wake(&self) {
+        let mut rx = self.wake_rx.lock().await;
+        let _ = rx.recv().await;
+    }
+
+    /// Take the wake sender out, making the double spawn impossible and
+    /// leaving the channel to close when every task holding a clone ends —
+    /// that is what wakes a consumer blocked on [`StreamCore::wait_wake`]
+    /// at close time.
+    pub(crate) fn take_wake(&self) -> Option<tokio::sync::mpsc::Sender<()>> {
+        self.wake_tx.lock().unwrap().take()
+    }
+
+    /// Spawn the reader and its supervisor. The reader is responsible for
+    /// pushing items and for waking; the supervisor guarantees the buffer
+    /// ends with exactly one terminal item even when the reader panics.
+    pub(crate) fn spawn_reader<F>(
+        self: &Arc<Self>,
+        reader: F,
+        wake_tx: tokio::sync::mpsc::Sender<()>,
+    ) where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let inner = tokio::spawn(reader);
+        let inner_abort = inner.abort_handle();
+        let outer = tokio::spawn(supervise(inner, Arc::clone(self), wake_tx));
+        let outer_abort = outer.abort_handle();
+        *self.tasks.lock().unwrap() = Some(Tasks {
+            inner_abort,
+            outer_abort,
+            join: Mutex::new(Some(outer)),
+        });
+    }
+
+    /// Stop the reader and wait until it is really gone; further
+    /// [`StreamCore::try_pop`] calls report a clean end.
+    pub(crate) async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.record_outcome(None);
+        let join = self
+            .tasks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|tasks| tasks.join.lock().unwrap().take());
+        if let Some(tasks) = self.tasks.lock().unwrap().as_ref() {
+            tasks.inner_abort.abort();
+            tasks.outer_abort.abort();
+        }
+        if let Some(join) = join {
+            // The reader is aborted; joining is a formality unless something
+            // is stuck, and then the timeout keeps the caller moving.
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, join).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buffer.lock().unwrap().len()
+    }
+}
+
+impl<T> StreamCore<T> {
+    /// Stop the reader tasks without waiting. Called by the owners' `Drop`
+    /// — a `Drop` on the core itself would be too late: the tasks hold
+    /// `Arc`s of it, so its own drop only runs after they end.
+    pub(crate) fn stop_tasks(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(tasks) = self.tasks.lock().unwrap().as_ref() {
+            tasks.inner_abort.abort();
+            tasks.outer_abort.abort();
+        }
+    }
+}
+
+impl<T> Drop for StreamCore<T> {
+    fn drop(&mut self) {
+        self.stop_tasks();
+    }
+}
+
+/// Guarantee that the buffer always ends with exactly one terminal item.
+async fn supervise<T: BufferItem>(
+    inner: tokio::task::JoinHandle<()>,
+    core: Arc<StreamCore<T>>,
+    wake_tx: tokio::sync::mpsc::Sender<()>,
+) {
+    let outcome = inner.await;
+    if !core.has_terminal() {
+        let item = match outcome {
+            // A reader that returns without a terminal item is a bug; still,
+            // the consumer must not hang.
+            Ok(()) => T::ended(),
+            Err(err) => {
+                let err = Error::Internal(format!("stream reader task failed: {err}"));
+                core.record_outcome(Some(err.clone()));
+                T::failed(err)
+            }
+        };
+        if item.terminal_error().is_none() {
+            core.record_outcome(None);
+        }
+        core.push(item);
+        let _ = wake_tx.try_send(());
+    }
+}
+
+/// One item handed from the watch reader towards the consumer. An event
+/// carries its buffer permit: the permit lives while the event sits in the
+/// buffer and is released when the consumer pops it — that is the back
+/// pressure.
 #[derive(Debug)]
 pub(crate) enum Item {
     Event(Event, tokio::sync::OwnedSemaphorePermit),
     Failed(Error),
     Ended,
+}
+
+impl BufferItem for Item {
+    fn is_terminal(&self) -> bool {
+        !matches!(self, Item::Event(..))
+    }
+
+    fn terminal_error(&self) -> Option<Error> {
+        match self {
+            Item::Event(..) => None,
+            Item::Failed(err) => Some(err.clone()),
+            Item::Ended => None,
+        }
+    }
+
+    fn failed(err: Error) -> Self {
+        Item::Failed(err)
+    }
+
+    fn ended() -> Self {
+        Item::Ended
+    }
 }
 
 /// What [`EventStream::try_next`] found in the buffer.
@@ -73,92 +352,17 @@ impl MessageSource for CrateSource {
     }
 }
 
-/// State shared by the reader, the supervisor and the consumer.
-struct Shared {
-    buffer: Mutex<VecDeque<Item>>,
+/// State specific to the watch: delivery permits for back pressure and the
+/// highest delivered revision.
+struct WatchState {
     permits: Arc<tokio::sync::Semaphore>,
-    /// The highest revision through which the stream received every
-    /// matching change: the creation base plus every delivered event's
-    /// `mod_revision`. `resume_revision` is this plus one.
-    delivered: AtomicI64,
-    /// The terminal outcome, recorded once and repeated afterwards:
-    /// `None` inside the outer option while the stream is live, `Some(None)`
-    /// for a clean end and `Some(Some(error))` for a failure.
-    terminal: Mutex<Option<Option<Error>>>,
-}
-
-impl Shared {
-    /// Record the terminal outcome if it is not recorded yet; the first
-    /// outcome wins.
-    fn end_with(&self, err: Option<Error>) {
-        let mut terminal = self.terminal.lock().unwrap();
-        if terminal.is_none() {
-            *terminal = Some(err);
-        }
-    }
-
-    /// The recorded outcome, when the stream is over.
-    fn outcome(&self) -> Option<Option<Error>> {
-        self.terminal.lock().unwrap().clone()
-    }
-
-    /// Resume with a fresh watch from here: everything through this
-    /// revision is delivered.
-    fn resume_revision(&self) -> i64 {
-        self.delivered.load(Ordering::SeqCst) + 1
-    }
-}
-
-fn push(shared: &Shared, item: Item) {
-    shared.buffer.lock().unwrap().push_back(item);
-}
-
-/// Pop the next item; the event's buffer permit is dropped here, which
-/// releases it back to the reader.
-fn pop(shared: &Shared) -> Option<Item> {
-    shared.buffer.lock().unwrap().pop_front()
-}
-
-/// True when a terminal item already sits in the buffer or the outcome is
-/// recorded.
-fn has_terminal(shared: &Shared) -> bool {
-    if shared.outcome().is_some() {
-        return true;
-    }
-    shared
-        .buffer
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|item| !matches!(item, Item::Event(..)))
-}
-
-/// The watcher handles: absent until the reader tasks are spawned.
-struct Tasks {
-    inner_abort: tokio::task::AbortHandle,
-    outer_abort: tokio::task::AbortHandle,
-    join: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    delivered: Arc<AtomicI64>,
 }
 
 /// An unbounded stream of watch events with Rust-side buffering.
 pub struct EventStream {
-    shared: Arc<Shared>,
-    /// The sender half of the wake channel, held until the reader spawns.
-    wake_tx: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
-    wake_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>,
-    tasks: Mutex<Option<Tasks>>,
-    closed: AtomicBool,
-}
-
-impl Drop for EventStream {
-    fn drop(&mut self) {
-        // Stop the tasks without waiting: nobody can await in `drop`.
-        self.closed.store(true, Ordering::SeqCst);
-        if let Some(tasks) = self.tasks.lock().unwrap().as_ref() {
-            tasks.inner_abort.abort();
-            tasks.outer_abort.abort();
-        }
-    }
+    core: Arc<StreamCore<Item>>,
+    state: WatchState,
 }
 
 impl EventStream {
@@ -175,16 +379,16 @@ impl EventStream {
     pub(crate) async fn prime(&self, events: Vec<Event>) {
         for event in events {
             let revision = event.kv.as_ref().map(|kv| kv.mod_revision);
-            let permit = match Arc::clone(&self.shared.permits).acquire_owned().await {
+            let permit = match Arc::clone(&self.state.permits).acquire_owned().await {
                 Ok(permit) => permit,
                 // The semaphore is never closed; a failure means the runtime
                 // is shutting down.
                 Err(_) => return,
             };
             if let Some(revision) = revision {
-                self.shared.delivered.fetch_max(revision, Ordering::SeqCst);
+                self.state.delivered.fetch_max(revision, Ordering::SeqCst);
             }
-            push(&self.shared, Item::Event(event, permit));
+            self.core.push(Item::Event(event, permit));
         }
     }
 
@@ -192,42 +396,28 @@ impl EventStream {
     pub(crate) fn spawn<S: MessageSource>(&mut self, source: S) {
         // The channel exists since construction; spawning twice would leave
         // the second reader without a wake sender.
-        let Some(wake_tx) = self.wake_tx.lock().unwrap().take() else {
+        let Some(wake_tx) = self.core.take_wake() else {
             debug_assert!(false, "the reader is already spawned");
             return;
         };
-        let inner = tokio::spawn(read_loop(source, Arc::clone(&self.shared), wake_tx.clone()));
-        let inner_abort = inner.abort_handle();
-        let outer = tokio::spawn(supervise(inner, Arc::clone(&self.shared), wake_tx));
-        let outer_abort = outer.abort_handle();
-        *self.tasks.lock().unwrap() = Some(Tasks {
-            inner_abort,
-            outer_abort,
-            join: Mutex::new(Some(outer)),
-        });
+        let read = read_loop(
+            source,
+            self.state.clone_state(),
+            Arc::clone(&self.core),
+            wake_tx.clone(),
+        );
+        self.core.spawn_reader(read, wake_tx);
     }
 
     /// Take the next buffered item without waiting.
     pub fn try_next(&self) -> Next {
-        if self.closed.load(Ordering::SeqCst) {
-            return Next::Ended(None);
-        }
-        match pop(&self.shared) {
-            Some(Item::Event(event, _permit)) => Next::Event(event),
-            Some(Item::Failed(err)) => {
-                self.shared.end_with(Some(err.clone()));
-                Next::Ended(Some(err))
-            }
-            Some(Item::Ended) => {
-                self.shared.end_with(None);
-                Next::Ended(None)
-            }
-            // The buffer is empty: if the stream is over, the outcome
-            // repeats; this is what keeps a re-check from spinning.
-            None => match self.shared.outcome() {
-                Some(outcome) => Next::Ended(outcome),
-                None => Next::Pending,
-            },
+        match self.core.try_pop() {
+            Popped::Item(Item::Event(event, _permit)) => Next::Event(event),
+            // The core resolves terminal items itself; this arm is an
+            // internal invariant.
+            Popped::Item(_) => unreachable!("terminal items come back as Ended"),
+            Popped::Ended(err) => Next::Ended(err),
+            Popped::Pending => Next::Pending,
         }
     }
 
@@ -235,66 +425,343 @@ impl EventStream {
     /// once when the reader is already gone: the terminal item is then
     /// waiting in the buffer.
     pub async fn wait_wake(&self) {
-        let mut rx = self.wake_rx.lock().await;
-        let _ = rx.recv().await;
+        self.core.wait_wake().await;
     }
 
     /// Stop the reader and wait until it is really gone; further
     /// [`EventStream::try_next`] calls report a clean end.
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.shared.end_with(None);
-        let join = self
-            .tasks
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|tasks| tasks.join.lock().unwrap().take());
-        if let Some(tasks) = self.tasks.lock().unwrap().as_ref() {
-            tasks.inner_abort.abort();
-            tasks.outer_abort.abort();
-        }
-        if let Some(join) = join {
-            // The reader is aborted; joining is a formality unless something
-            // is stuck, and then the timeout keeps the caller moving.
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, join).await;
-        }
+        self.core.close().await;
     }
 
     /// The highest revision through which every matching change is already
     /// received. It can run ahead of what the consumer has processed: for
     /// checkpoints use the `mod_revision` of the handled event.
     pub fn revision(&self) -> i64 {
-        self.shared.delivered.load(Ordering::SeqCst)
+        self.state.delivered.load(Ordering::SeqCst)
     }
 
     /// The revision to resume a fresh watch from: [`EventStream::revision`]
     /// plus one.
     pub fn resume_revision(&self) -> i64 {
-        self.shared.resume_revision()
+        self.state.delivered.load(Ordering::SeqCst) + 1
     }
 
     /// A stream with a buffer of the given size; tests use a tiny one to
     /// exercise back pressure.
     fn with_limit(base: i64, limit: usize) -> Self {
-        let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(1);
         Self {
-            shared: Arc::new(Shared {
-                buffer: Mutex::new(VecDeque::new()),
+            core: Arc::new(StreamCore::new()),
+            state: WatchState {
                 permits: Arc::new(tokio::sync::Semaphore::new(limit)),
-                delivered: AtomicI64::new(base),
-                terminal: Mutex::new(None),
-            }),
-            wake_tx: Mutex::new(Some(wake_tx)),
-            wake_rx: Arc::new(tokio::sync::Mutex::new(wake_rx)),
-            tasks: Mutex::new(None),
-            closed: AtomicBool::new(false),
+                delivered: Arc::new(AtomicI64::new(base)),
+            },
         }
     }
 
     #[cfg(test)]
     fn buffered_len(&self) -> usize {
-        self.shared.buffer.lock().unwrap().len()
+        self.core.buffered_len()
+    }
+}
+
+impl WatchState {
+    fn clone_state(&self) -> WatchState {
+        WatchState {
+            permits: Arc::clone(&self.permits),
+            delivered: Arc::clone(&self.delivered),
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        // Stop the tasks without waiting: nobody can await in `drop`.
+        self.core.stop_tasks();
+    }
+}
+
+async fn read_loop<S: MessageSource>(
+    mut source: S,
+    state: WatchState,
+    core: Arc<StreamCore<Item>>,
+    wake_tx: tokio::sync::mpsc::Sender<()>,
+) {
+    loop {
+        match source.message().await {
+            Ok(Some(response)) => {
+                // The server cancelled the watcher: its reason decides the
+                // error the consumer sees.
+                if response.canceled() {
+                    let err = cancel_error(&response);
+                    core.record_outcome(Some(err.clone()));
+                    core.push(Item::Failed(err));
+                    let _ = wake_tx.try_send(());
+                    return;
+                }
+                for event in response.events() {
+                    // Back pressure: one permit per buffered event, held
+                    // until the consumer pops it.
+                    let permit = match Arc::clone(&state.permits).acquire_owned().await {
+                        Ok(permit) => permit,
+                        // The semaphore is never closed; a failure means
+                        // the runtime is shutting down.
+                        Err(_) => return,
+                    };
+                    let event = Event::from(event);
+                    if let Some(kv) = &event.kv {
+                        state.delivered.fetch_max(kv.mod_revision, Ordering::SeqCst);
+                    }
+                    core.push(Item::Event(event, permit));
+                    let _ = wake_tx.try_send(());
+                }
+            }
+            // The server closed the stream: a break, not a clean end — the
+            // consumer resumes with a fresh watch.
+            Ok(None) => {
+                let err = Error::WatchInterrupted {
+                    resume_revision: state.delivered.load(Ordering::SeqCst) + 1,
+                    message: "the watch stream was closed by etcd".to_string(),
+                };
+                core.record_outcome(Some(err.clone()));
+                core.push(Item::Failed(err));
+                let _ = wake_tx.try_send(());
+                return;
+            }
+            Err(err) => {
+                let mapped = Error::from(err);
+                let outcome = if mapped.is_disconnect() {
+                    Error::WatchInterrupted {
+                        resume_revision: state.delivered.load(Ordering::SeqCst) + 1,
+                        message: mapped.to_string(),
+                    }
+                } else {
+                    mapped
+                };
+                core.record_outcome(Some(outcome.clone()));
+                core.push(Item::Failed(outcome));
+                let _ = wake_tx.try_send(());
+                return;
+            }
+        }
+    }
+}
+
+/// One item of the keep-alive buffer.
+#[derive(Debug)]
+pub enum KeepAliveItem {
+    Renewal(LeaseKeepAliveResponse),
+    Failed(Error),
+    Ended,
+}
+
+impl BufferItem for KeepAliveItem {
+    fn is_terminal(&self) -> bool {
+        !matches!(self, KeepAliveItem::Renewal(..))
+    }
+
+    fn terminal_error(&self) -> Option<Error> {
+        match self {
+            KeepAliveItem::Renewal(..) => None,
+            KeepAliveItem::Failed(err) => Some(err.clone()),
+            KeepAliveItem::Ended => None,
+        }
+    }
+
+    fn failed(err: Error) -> Self {
+        KeepAliveItem::Failed(err)
+    }
+
+    fn ended() -> Self {
+        KeepAliveItem::Ended
+    }
+}
+
+/// What [`KeepAliveStream::try_next`] found in the buffer.
+#[derive(Debug)]
+pub enum KeepAliveNext {
+    /// A confirmed renewal.
+    Renewal(LeaseKeepAliveResponse),
+    /// The stream has terminated; the error, when present, is the reason.
+    Ended(Option<Error>),
+    /// The buffer is empty and the stream is live: await the wake-up.
+    Pending,
+}
+
+/// The renewal half of a keep-alive stream: the request sender and the
+/// response receiver of one gRPC stream. Split into a trait so tests can
+/// drive the renewal loop without the network.
+pub(crate) trait RenewalExchange: Send + 'static {
+    fn renew(&mut self)
+    -> impl std::future::Future<Output = Result<(), etcd_client::Error>> + Send;
+
+    fn next_response(
+        &mut self,
+    ) -> impl std::future::Future<
+        Output = Result<Option<etcd_client::LeaseKeepAliveResponse>, etcd_client::Error>,
+    > + Send;
+}
+
+/// The exchange over the client crate's keeper and stream.
+pub(crate) struct CrateExchange {
+    pub(crate) keeper: etcd_client::LeaseKeeper,
+    pub(crate) stream: etcd_client::LeaseKeepAliveStream,
+}
+
+impl RenewalExchange for CrateExchange {
+    async fn renew(&mut self) -> Result<(), etcd_client::Error> {
+        self.keeper.keep_alive().await
+    }
+
+    async fn next_response(
+        &mut self,
+    ) -> Result<Option<etcd_client::LeaseKeepAliveResponse>, etcd_client::Error> {
+        self.stream.message().await
+    }
+}
+
+/// The renewing loop: every `interval` seconds it queues a renewal and
+/// buffers the confirmed answer. A renewal answer with a non-positive TTL
+/// means the lease is gone; a closed stream, a failed send or a transport
+/// error is a break — a failed send always means the gRPC call itself has
+/// ended, because the deliberate stops abort this task before any send.
+async fn keep_alive_loop<E: RenewalExchange>(
+    mut exchange: E,
+    interval: Duration,
+    limit: usize,
+    core: Arc<StreamCore<KeepAliveItem>>,
+    wake_tx: tokio::sync::mpsc::Sender<()>,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires at once, but the crate has renewed during the
+    // opening; the schedule starts after that.
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if let Err(err) = exchange.renew().await {
+            let outcome = Error::Unavailable(format!("the keep-alive renewal failed: {err}"));
+            core.record_outcome(Some(outcome.clone()));
+            core.push(KeepAliveItem::Failed(outcome));
+            let _ = wake_tx.try_send(());
+            return;
+        }
+        match exchange.next_response().await {
+            Ok(Some(response)) if response.ttl() > 0 => {
+                core.push_evicting(
+                    KeepAliveItem::Renewal(LeaseKeepAliveResponse::from(response)),
+                    limit,
+                );
+                let _ = wake_tx.try_send(());
+            }
+            Ok(Some(response)) => {
+                let err = Error::LeaseExpired {
+                    message: format!("etcd reports the lease {} as gone", response.id()),
+                };
+                core.record_outcome(Some(err.clone()));
+                core.push(KeepAliveItem::Failed(err));
+                let _ = wake_tx.try_send(());
+                return;
+            }
+            // The server closed the stream: a break — a fresh keep-alive is
+            // the caller's decision, the lease expires meanwhile.
+            Ok(None) => {
+                let err =
+                    Error::Unavailable("the keep-alive stream was closed by etcd".to_string());
+                core.record_outcome(Some(err.clone()));
+                core.push(KeepAliveItem::Failed(err));
+                let _ = wake_tx.try_send(());
+                return;
+            }
+            Err(err) => {
+                let mapped = Error::from(err);
+                let outcome = if mapped.is_disconnect() {
+                    Error::Unavailable(format!("the keep-alive stream broke: {mapped}"))
+                } else {
+                    mapped
+                };
+                core.record_outcome(Some(outcome.clone()));
+                core.push(KeepAliveItem::Failed(outcome));
+                let _ = wake_tx.try_send(());
+                return;
+            }
+        }
+    }
+}
+
+/// The stream of lease renewals: a Rust-side task renews the lease on a
+/// timer, the consumer reads the confirmed answers. Renewal does not
+/// depend on reading: closing the client does not stop it either — only
+/// [`KeepAliveStream::close`], a context manager or dropping the last
+/// reference does.
+pub struct KeepAliveStream {
+    id: i64,
+    core: Arc<StreamCore<KeepAliveItem>>,
+}
+
+impl KeepAliveStream {
+    pub(crate) fn new(id: i64) -> Self {
+        Self {
+            id,
+            core: Arc::new(StreamCore::new()),
+        }
+    }
+
+    /// The lease the stream renews.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// Spawn the renewal loop over any exchange.
+    pub(crate) fn spawn<E: RenewalExchange>(
+        &mut self,
+        exchange: E,
+        interval: Duration,
+        limit: usize,
+    ) {
+        let Some(wake_tx) = self.core.take_wake() else {
+            debug_assert!(false, "the reader is already spawned");
+            return;
+        };
+        let read = keep_alive_loop(
+            exchange,
+            interval,
+            limit,
+            Arc::clone(&self.core),
+            wake_tx.clone(),
+        );
+        self.core.spawn_reader(read, wake_tx);
+    }
+
+    /// Take the next buffered answer without waiting.
+    pub fn try_next(&self) -> KeepAliveNext {
+        match self.core.try_pop() {
+            Popped::Item(KeepAliveItem::Renewal(response)) => KeepAliveNext::Renewal(response),
+            // The core resolves terminal items itself; this arm is an
+            // internal invariant.
+            Popped::Item(_) => unreachable!("terminal items come back as Ended"),
+            Popped::Ended(err) => KeepAliveNext::Ended(err),
+            Popped::Pending => KeepAliveNext::Pending,
+        }
+    }
+
+    /// Wait until the renewal task reports fresh data or terminates.
+    pub async fn wait_wake(&self) {
+        self.core.wait_wake().await;
+    }
+
+    /// Stop the renewal; further [`KeepAliveStream::try_next`] calls
+    /// report a clean end. Without renewals the lease expires after its
+    /// TTL.
+    pub async fn close(&self) {
+        self.core.close().await;
+    }
+}
+
+impl Drop for KeepAliveStream {
+    fn drop(&mut self) {
+        // Stop the tasks without waiting: nobody can await in `drop`.
+        self.core.stop_tasks();
     }
 }
 
@@ -380,99 +847,6 @@ pub(crate) fn cancel_error(response: &etcd_client::WatchResponse) -> Error {
         }
     } else {
         Error::WatchCancelled { reason }
-    }
-}
-
-async fn read_loop<S: MessageSource>(
-    mut source: S,
-    shared: Arc<Shared>,
-    wake_tx: tokio::sync::mpsc::Sender<()>,
-) {
-    loop {
-        match source.message().await {
-            Ok(Some(response)) => {
-                // The server cancelled the watcher: its reason decides the
-                // error the consumer sees.
-                if response.canceled() {
-                    let err = cancel_error(&response);
-                    shared.end_with(Some(err.clone()));
-                    push(&shared, Item::Failed(err));
-                    let _ = wake_tx.try_send(());
-                    return;
-                }
-                for event in response.events() {
-                    // Back pressure: one permit per buffered event, held
-                    // until the consumer pops it.
-                    let permit = match Arc::clone(&shared.permits).acquire_owned().await {
-                        Ok(permit) => permit,
-                        // The semaphore is never closed; a failure means
-                        // the runtime is shutting down.
-                        Err(_) => return,
-                    };
-                    let event = Event::from(event);
-                    if let Some(kv) = &event.kv {
-                        shared
-                            .delivered
-                            .fetch_max(kv.mod_revision, Ordering::SeqCst);
-                    }
-                    push(&shared, Item::Event(event, permit));
-                    let _ = wake_tx.try_send(());
-                }
-            }
-            // The server closed the stream: a break, not a clean end — the
-            // consumer resumes with a fresh watch.
-            Ok(None) => {
-                let err = Error::WatchInterrupted {
-                    resume_revision: shared.resume_revision(),
-                    message: "the watch stream was closed by etcd".to_string(),
-                };
-                shared.end_with(Some(err.clone()));
-                push(&shared, Item::Failed(err));
-                let _ = wake_tx.try_send(());
-                return;
-            }
-            Err(err) => {
-                let mapped = Error::from(err);
-                let outcome = if mapped.is_disconnect() {
-                    Error::WatchInterrupted {
-                        resume_revision: shared.resume_revision(),
-                        message: mapped.to_string(),
-                    }
-                } else {
-                    mapped
-                };
-                shared.end_with(Some(outcome.clone()));
-                push(&shared, Item::Failed(outcome));
-                let _ = wake_tx.try_send(());
-                return;
-            }
-        }
-    }
-}
-
-/// Guarantee that the buffer always ends with exactly one terminal item.
-async fn supervise(
-    inner: tokio::task::JoinHandle<()>,
-    shared: Arc<Shared>,
-    wake_tx: tokio::sync::mpsc::Sender<()>,
-) {
-    let outcome = inner.await;
-    if !has_terminal(&shared) {
-        let item = match outcome {
-            // A reader that returns without a terminal item is a bug; still,
-            // the consumer must not hang.
-            Ok(()) => Item::Ended,
-            Err(err) => {
-                let err = Error::Internal(format!("watch reader task failed: {err}"));
-                shared.end_with(Some(err.clone()));
-                Item::Failed(err)
-            }
-        };
-        if matches!(item, Item::Ended) {
-            shared.end_with(None);
-        }
-        push(&shared, item);
-        let _ = wake_tx.try_send(());
     }
 }
 
@@ -855,6 +1229,27 @@ mod tests {
         assert!(matches!(stream.try_next(), Next::Ended(None)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn close_wakes_a_consumer_waiting_for_wake() {
+        // A consumer parked in `wait_wake` must not hang when the stream is
+        // closed: the aborted tasks drop the last wake senders.
+        let mut stream = EventStream::new(0);
+        stream.spawn(FakeSource::hanging());
+        tokio::select! {
+            _ = stream.wait_wake() => {}
+            _ = stream.close() => {
+                // The close finished first; the aborted reader drops its
+                // sender and the parked waiter must be released right away.
+                tokio::time::timeout(TIMEOUT, stream.wait_wake())
+                    .await
+                    .expect("close did not wake the parked waiter");
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("neither the wake-up nor the close arrived in time");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn drop_stops_the_reader_task() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -1075,6 +1470,340 @@ mod tests {
             .await
             .expect_err("a closed stream must fail");
             assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
+        }
+    }
+
+    mod keep_alive_tests {
+        use super::super::{KeepAliveNext, KeepAliveStream, RenewalExchange};
+        use crate::error::Error;
+        use crate::model::LeaseKeepAliveResponse;
+        use etcd_client::proto::PbLeaseKeepAliveResponse;
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const INTERVAL: Duration = Duration::from_secs(1);
+        const LIMIT: usize = 16;
+
+        /// A renewal answer with the given TTL, as etcd sends it.
+        fn renewal(id: i64, ttl: i64) -> etcd_client::LeaseKeepAliveResponse {
+            etcd_client::LeaseKeepAliveResponse(PbLeaseKeepAliveResponse {
+                id,
+                ttl,
+                ..Default::default()
+            })
+        }
+
+        /// One scripted answer of the fake exchange.
+        enum Answer {
+            Ok(etcd_client::LeaseKeepAliveResponse),
+            Err(etcd_client::Error),
+            None,
+        }
+
+        /// An exchange over a script: every renewal is counted, answers
+        /// replay in order, and after the script the exchange hangs like a
+        /// live stream. `fail_renew` makes the send fail once, `panic_on_next`
+        /// makes the next read panic.
+        struct FakeExchange {
+            script: VecDeque<Answer>,
+            renewals: Arc<AtomicUsize>,
+            fail_renew: bool,
+            panic_on_next: bool,
+            dropped: Option<Arc<AtomicBool>>,
+        }
+
+        impl FakeExchange {
+            fn answers(count: usize, ttl: i64, renewals: Arc<AtomicUsize>) -> Self {
+                Self {
+                    script: (0..count).map(|_| Answer::Ok(renewal(42, ttl))).collect(),
+                    renewals,
+                    fail_renew: false,
+                    panic_on_next: false,
+                    dropped: None,
+                }
+            }
+
+            fn script(answers: Vec<Answer>) -> Self {
+                Self {
+                    script: answers.into(),
+                    renewals: Arc::new(AtomicUsize::new(0)),
+                    fail_renew: false,
+                    panic_on_next: false,
+                    dropped: None,
+                }
+            }
+
+            fn hanging() -> Self {
+                Self::script(Vec::new())
+            }
+
+            fn renew_fails(mut self) -> Self {
+                self.fail_renew = true;
+                self
+            }
+
+            fn panicking(mut self) -> Self {
+                self.panic_on_next = true;
+                self
+            }
+
+            fn with_drop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+                self.dropped = Some(flag);
+                self
+            }
+        }
+
+        impl RenewalExchange for FakeExchange {
+            async fn renew(&mut self) -> Result<(), etcd_client::Error> {
+                if self.fail_renew {
+                    return Err(etcd_client::Error::LeaseKeepAliveError(
+                        "stream gone".into(),
+                    ));
+                }
+                self.renewals.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn next_response(
+                &mut self,
+            ) -> Result<Option<etcd_client::LeaseKeepAliveResponse>, etcd_client::Error>
+            {
+                if self.panic_on_next {
+                    panic!("fake exchange panic");
+                }
+                match self.script.pop_front() {
+                    Some(Answer::Ok(response)) => Ok(Some(response)),
+                    Some(Answer::Err(err)) => Err(err),
+                    Some(Answer::None) => Ok(None),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+
+        impl Drop for FakeExchange {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.dropped {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        fn spawn(exchange: FakeExchange) -> KeepAliveStream {
+            let mut stream = KeepAliveStream::new(42);
+            stream.spawn(exchange, INTERVAL, LIMIT);
+            stream
+        }
+
+        /// Consume the next renewal, with a timeout.
+        async fn next_renewal(stream: &KeepAliveStream) -> LeaseKeepAliveResponse {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    match stream.try_next() {
+                        KeepAliveNext::Renewal(response) => return response,
+                        KeepAliveNext::Pending => stream.wait_wake().await,
+                        KeepAliveNext::Ended(_) => {
+                            panic!("expected a renewal, got the end of the stream")
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("did not receive a renewal in time")
+        }
+
+        /// Consume until a terminal item, with a timeout.
+        async fn drain_to_terminal(stream: &KeepAliveStream) -> KeepAliveNext {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    match stream.try_next() {
+                        KeepAliveNext::Renewal(_) => {}
+                        KeepAliveNext::Pending => stream.wait_wake().await,
+                        next @ KeepAliveNext::Ended(_) => return next,
+                    }
+                }
+            })
+            .await
+            .expect("the stream did not reach a terminal item in time")
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn renewals_follow_the_interval_and_answer_each_one() {
+            let renewals = Arc::new(AtomicUsize::new(0));
+            let stream = spawn(FakeExchange::answers(4, 60, Arc::clone(&renewals)));
+            assert_eq!(stream.id(), 42);
+            for _ in 0..4 {
+                let answer = next_renewal(&stream).await;
+                assert_eq!(answer.id, 42);
+                assert_eq!(answer.ttl, 60);
+            }
+            assert_eq!(renewals.load(Ordering::SeqCst), 4, "one renewal per answer");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_zero_ttl_ends_the_stream_with_lease_expired() {
+            let stream = spawn(FakeExchange::script(vec![Answer::Ok(renewal(42, 0))]));
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::LeaseExpired { message })) => {
+                    assert!(message.contains("42"), "{message}");
+                }
+                other => panic!("expected a lease expiry, got {other:?}"),
+            }
+            // The outcome sticks like any terminal one.
+            assert!(matches!(
+                stream.try_next(),
+                KeepAliveNext::Ended(Some(Error::LeaseExpired { .. }))
+            ));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_server_close_is_a_break_not_an_expiry() {
+            let stream = spawn(FakeExchange::script(vec![Answer::None]));
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_transport_error_is_unavailable_and_other_errors_stay_themselves() {
+            let stream = spawn(FakeExchange::script(vec![Answer::Err(
+                etcd_client::Error::GRpcStatus(tonic::Status::new(
+                    tonic::Code::Unknown,
+                    "h2 protocol error: error reading a body from connection",
+                )),
+            )]));
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+
+            // An oversized frame: etcd answered with a rejection — not a
+            // disconnect, a resume would hit the same frame.
+            let stream = spawn(FakeExchange::script(vec![Answer::Err(
+                etcd_client::Error::GRpcStatus(tonic::Status::new(
+                    tonic::Code::OutOfRange,
+                    "Received message larger than max",
+                )),
+            )]));
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::RequestRejected { code, .. })) => {
+                    assert_eq!(code.name(), "OUT_OF_RANGE");
+                }
+                other => panic!("expected the request error itself, got {other:?}"),
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_renew_ends_the_stream_with_unavailable() {
+            // The send fails when the gRPC call itself has ended — a cut,
+            // not a clean end: the deliberate stops abort this task before
+            // any send.
+            let stream = spawn(FakeExchange::hanging().renew_fails());
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reader_panic_is_supervised() {
+            let stream = spawn(FakeExchange::hanging().panicking());
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::Internal(message))) => {
+                    assert!(message.contains("panicked"), "{message}");
+                }
+                other => panic!("expected an internal failure, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn close_stops_the_renewals_and_repeats_the_end() {
+            let stream = spawn(FakeExchange::hanging());
+            let started = std::time::Instant::now();
+            stream.close().await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "close took too long: {:?}",
+                started.elapsed()
+            );
+            assert!(matches!(stream.try_next(), KeepAliveNext::Ended(None)));
+            assert!(matches!(stream.try_next(), KeepAliveNext::Ended(None)));
+        }
+
+        #[tokio::test]
+        async fn drop_stops_the_renewal_task() {
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut stream = KeepAliveStream::new(42);
+            stream.spawn(
+                FakeExchange::hanging().with_drop_flag(Arc::clone(&flag)),
+                INTERVAL,
+                LIMIT,
+            );
+            drop(stream);
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                flag.load(Ordering::SeqCst),
+                "the renewal exchange was not dropped"
+            );
+        }
+
+        #[test]
+        fn unread_answers_are_evicted_oldest_first_and_terminals_survive() {
+            // The buffered item, as the renewal loop builds it: converted
+            // into the model type.
+            fn item(ttl: i64) -> super::super::KeepAliveItem {
+                super::super::KeepAliveItem::Renewal(LeaseKeepAliveResponse::from(renewal(42, ttl)))
+            }
+            // Directly on the shared core: no runtime involved.
+            let core = Arc::new(super::super::StreamCore::new());
+            for ttl in 0..5i64 {
+                core.push_evicting(item(ttl), 3);
+            }
+            // The two oldest answers were evicted: the buffer holds 2, 3, 4.
+            for expected in [2, 3, 4] {
+                match core.try_pop() {
+                    super::super::Popped::Item(super::super::KeepAliveItem::Renewal(response)) => {
+                        assert_eq!(response.ttl, expected);
+                    }
+                    other => panic!("expected a renewal, got {other:?}"),
+                }
+            }
+            assert!(matches!(core.try_pop(), super::super::Popped::Pending));
+            // A terminal item is never evicted and never displaced.
+            core.push(super::super::KeepAliveItem::Failed(Error::Unavailable(
+                "x".into(),
+            )));
+            for ttl in [9, 10, 11] {
+                core.push_evicting(item(ttl), 3);
+            }
+            match core.try_pop() {
+                super::super::Popped::Ended(Some(Error::Unavailable(_))) => {}
+                other => panic!("the terminal item was lost, got {other:?}"),
+            }
+            // The live items pushed after the terminal come out next.
+            for expected in [10, 11] {
+                match core.try_pop() {
+                    super::super::Popped::Item(super::super::KeepAliveItem::Renewal(response)) => {
+                        assert_eq!(response.ttl, expected);
+                    }
+                    other => panic!("expected a renewal, got {other:?}"),
+                }
+            }
+            // The recorded outcome sticks from here on, as on any stream.
+            assert!(matches!(
+                core.try_pop(),
+                super::super::Popped::Ended(Some(Error::Unavailable(_)))
+            ));
         }
     }
 }

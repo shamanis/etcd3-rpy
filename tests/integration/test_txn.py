@@ -17,6 +17,7 @@ from etcd3_rpy import (
     Compare,
     DeleteResponse,
     EtcdInvalidArgument,
+    EtcdLeaseExpired,
     EtcdRequestError,
     EtcdUnavailable,
     GetResponse,
@@ -41,8 +42,8 @@ def a_prefix() -> bytes:
 
 
 def grant_lease(etcd_url: str, ttl: int = 120) -> int:
-    """Grant a lease through the etcd JSON gateway; lease operations land
-    with the Lease change."""
+    """Grant a lease through the etcd JSON gateway; the txn tests need
+    only its identifier."""
     body = json.dumps({"TTL": ttl}).encode()
     request = urllib.request.Request(
         f"{etcd_url}/v3/lease/grant",
@@ -519,13 +520,14 @@ def test_an_unknown_lease_rejects_the_whole_transaction(etcd_url: str) -> None:
     async def scenario() -> None:
         async with await AsyncClient.connect([etcd_url]) as client:
             key = a_key()
-            with pytest.raises(EtcdRequestError) as raised:
+            with pytest.raises(EtcdLeaseExpired) as raised:
                 await client.kv.txn(
                     success=[
                         TxnOp.put(key, b"v"),
                         TxnOp.put(a_key(), b"v", lease=UNKNOWN_LEASE),
                     ]
                 )
+            assert isinstance(raised.value, EtcdRequestError)
             assert raised.value.code == "NOT_FOUND"
             assert await client.kv.get(key) is None
 

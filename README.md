@@ -52,10 +52,15 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 
 - `AsyncClient` / `Client` — the two clients; `client.kv` holds `put`,
   `get`, `get_range`, `delete`, `compact` and `txn`; `client.watch.watch(key,
-  ...)` streams events for a key, a range or a prefix, async and sync
+  ...)` streams events for a key, a range or a prefix; `client.lease` holds
+  `grant`, `revoke`, `time_to_live`, `leases`, `refresh` and `keep_alive` —
+  async and sync
 - `KeyValue`, `PutResponse`, `GetResponse`, `DeleteResponse`,
   `CompactionResponse`, `ResponseHeader`, `Event` — the data model
 - `Compare`, `TxnOp`, `TxnResponse` — the transaction vocabulary
+- `LeaseGrantResponse`, `LeaseTimeToLiveResponse`, `LeaseKeepAliveResponse`,
+  `LeaseRevokeResponse`, `AsyncKeepAliveStream` / `KeepAliveStream` — the
+  lease vocabulary and the renewal streams
 - `prefix_range_end(prefix)` — the end of the range covering a prefix
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
@@ -379,6 +384,98 @@ has received changes; `revision` can run ahead of what your code has
 processed, so for checkpoints use the `mod_revision` of the handled
 event.
 
+### Leasing keys
+
+A lease makes keys disappear on their own: attach keys to it with
+`put(lease=...)`, and they are deleted when the lease expires or is
+revoked. Grant one, renew it, and let it go:
+
+```python
+import asyncio
+
+import etcd3_rpy
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        grant = await client.lease.grant(60)
+        await client.kv.put(b"service/leader", b"me", lease=grant.id)
+
+        # keep_alive renews the lease in the background, every third of
+        # the TTL here, without this process doing anything; the call
+        # returns only after etcd confirmed a renewal.
+        stream = await client.lease.keep_alive(grant.id)
+        renewal = await stream.__anext__()
+        print("renewed to", renewal.ttl)
+
+        # Closing the stream (or dropping the last reference) stops the
+        # renewal; revoke deletes the attached keys right away.
+        await stream.aclose()
+        await client.lease.revoke(grant.id)
+        assert await client.kv.get(b"service/leader") is None
+
+
+asyncio.run(main())
+```
+
+`grant(ttl, *, lease_id=0)` returns the identifier etcd chose; the
+answer's `ttl` is etcd's decision too — never below the server minimum
+(2 seconds by default), so it may exceed what you asked for. Pass
+`lease_id` to request a concrete identifier; a duplicate raises
+`EtcdRequestError` with `FAILED_PRECONDITION`. The identifier is a plain
+number: use it from any client, attach keys with
+`kv.put(..., lease=id)`, read the state with
+`lease.time_to_live(id, keys=True)` (the attached `keys`, the remaining
+`ttl`, the `granted_ttl`; `None` once the lease is gone), list live
+leases with `lease.leases()`, renew once with `lease.refresh(id)`.
+
+**Losing the lease.** When the lease is gone — expired, revoked, or
+never existed — a `put`, a transaction operation and a `revoke` raise
+`EtcdLeaseExpired` (a subclass of `EtcdRequestError` with the code
+`NOT_FOUND`), and a renewal stream ends with the same exception. Whatever
+the lease protected must be re-acquired, not retried:
+
+```python
+import asyncio
+
+import etcd3_rpy
+from etcd3_rpy import EtcdLeaseExpired
+
+
+async def main() -> None:
+    async with await etcd3_rpy.AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        grant = await client.lease.grant(60)
+        stream = await client.lease.keep_alive(grant.id, interval=1.0)
+
+        async def lose_the_lease() -> None:
+            await asyncio.sleep(0.5)
+            # Somewhere else, the holder gives the lease up:
+            await client.lease.revoke(grant.id)
+
+        loser = asyncio.ensure_future(lose_the_lease())
+        try:
+            async for renewal in stream:
+                print("renewed to", renewal.ttl)
+        except EtcdLeaseExpired as exc:
+            print("lease lost:", exc.code)
+        await loser
+
+
+asyncio.run(main())
+```
+
+A renewal stream keeps renewing whether or not you read its answers.
+Stopping it is explicit — `aclose()` / `close()`, the `async with` /
+`with` block, or dropping the last reference — and then the lease
+expires after its TTL. A lost connection ends the stream with
+`EtcdUnavailable` and the library never resumes on its own, like watch;
+open a fresh stream when you decide the lease is still yours. Closing
+the client does not stop an open renewal stream.
+
+The synchronous client has the same `lease` sub-API: the same methods,
+a blocking renewal stream whose `next()` waits with the GIL released,
+and the same errors.
+
 ### Errors
 
 Every error derives from `EtcdError`, so one handler catches anything the
@@ -390,6 +487,7 @@ library can raise. Branch by class, and by `code` for the status errors:
 | `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
 | `EtcdAuthFailed` | `EtcdStatusError` | credentials rejected, permission denied |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
+| `EtcdLeaseExpired` | `EtcdRequestError` | the lease is gone (expired, revoked or unknown): stop and re-acquire whatever it protected |
 | `EtcdServerError` | `EtcdStatusError` | etcd failed on its own side |
 | `EtcdWatchCancelled` | `EtcdError` | etcd cancelled the watcher; `reason` carries its text |
 | `EtcdCompacted` | `EtcdWatchCancelled` | the watched history is compacted; `compact_revision` is the minimum kept revision |
@@ -419,7 +517,11 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 - Watch: a key, a range or a prefix, from a revision, with `prev_kv` and
   server-side filters; async and sync streams, confirmed creation,
   explicit resume after a break, compaction as a distinct error.
-- Lease, auth, cluster and maintenance APIs, and the compatibility shims
+- Lease: `grant` with a requested identifier, `revoke` with the attached
+  keys, `time_to_live` with `keys`, `leases`, one-shot `refresh`, and a
+  background `keep_alive` stream that renews without touching Python; a
+  lost lease is `EtcdLeaseExpired` on both clients.
+- Auth, cluster and maintenance APIs, and the compatibility shims
   land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
