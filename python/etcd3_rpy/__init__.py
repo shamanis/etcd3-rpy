@@ -6,12 +6,15 @@
 """
 
 from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is added from Rust
+    AsyncAuth as AsyncAuth,
     AsyncClient as AsyncClient,
     AsyncKeepAliveStream as AsyncKeepAliveStream,
     AsyncKv as AsyncKv,
     AsyncLease as AsyncLease,
     AsyncWatch as AsyncWatch,
     AsyncWatchStream as AsyncWatchStream,
+    Auth as Auth,
+    AuthResponse as AuthResponse,
     Client as Client,
     KeepAliveStream as KeepAliveStream,
     Lease as Lease,
@@ -19,6 +22,9 @@ from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is ad
     LeaseKeepAliveResponse as LeaseKeepAliveResponse,
     LeaseRevokeResponse as LeaseRevokeResponse,
     LeaseTimeToLiveResponse as LeaseTimeToLiveResponse,
+    Permission as Permission,
+    RoleGetResponse as RoleGetResponse,
+    UserGetResponse as UserGetResponse,
     Watch as Watch,
     WatchStream as WatchStream,
     Compare as Compare,
@@ -60,6 +66,8 @@ __all__ = [
     "Client",
     "configure",
     # sub-APIs
+    "AsyncAuth",
+    "Auth",
     "AsyncKv",
     "Kv",
     "AsyncWatch",
@@ -88,6 +96,11 @@ __all__ = [
     "LeaseTimeToLiveResponse",
     "LeaseKeepAliveResponse",
     "ResponseHeader",
+    # auth answers
+    "AuthResponse",
+    "UserGetResponse",
+    "RoleGetResponse",
+    "Permission",
     # errors
     "RustPanic",
     "EtcdError",

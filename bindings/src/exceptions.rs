@@ -114,6 +114,8 @@ pub(crate) fn mapping(err: &CoreError) -> Mapped {
 /// the installed package.
 pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
     let mapped = mapping(&err);
+    let needs_hint =
+        mapped.class == "EtcdAuthFailed" && mapped.message == "etcdserver: user name is empty";
     let module = match py.import("etcd3_rpy.exceptions") {
         Ok(module) => module,
         Err(import_error) => return import_error,
@@ -137,7 +139,19 @@ pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
         }
     };
     match built {
-        Ok(instance) => PyErr::from_value(instance),
+        Ok(instance) => {
+            // The error of a credential-less client against a secured
+            // cluster reads "user name is empty", which says nothing about
+            // the fix; point at `connect` without touching the etcd text
+            // (issue etcd3-py#41 made this error look like broken auth).
+            if needs_hint {
+                let _ = instance.call_method1(
+                    "add_note",
+                    ("etcd requires authentication: pass `user` and `password` to `connect`",),
+                );
+            }
+            PyErr::from_value(instance)
+        }
         Err(call_error) => call_error,
     }
 }
@@ -178,6 +192,32 @@ fn raise_simple(py: Python<'_>, class: &'static str, message: String) -> PyErr {
 mod tests {
     use super::mapping;
     use etcd3_rpy_core::error::{Code, Error as CoreError};
+
+    #[test]
+    fn the_user_name_is_empty_refusal_carries_the_connect_hint() {
+        // The hint is decided from the mapping alone, before any exception
+        // is built; only this one message earns it.
+        let earns = |err: CoreError| {
+            let mapped = mapping(&err);
+            mapped.class == "EtcdAuthFailed" && mapped.message == "etcdserver: user name is empty"
+        };
+        assert!(earns(CoreError::AuthFailed {
+            code: Code::InvalidArgument,
+            message: "etcdserver: user name is empty".into(),
+        }));
+        assert!(!earns(CoreError::AuthFailed {
+            code: Code::InvalidArgument,
+            message: "etcdserver: user name is empty ".into(),
+        }));
+        assert!(!earns(CoreError::AuthFailed {
+            code: Code::PermissionDenied,
+            message: "etcdserver: permission denied".into(),
+        }));
+        assert!(!earns(CoreError::RequestRejected {
+            code: Code::InvalidArgument,
+            message: "etcdserver: user name is empty".into(),
+        }));
+    }
 
     #[test]
     fn every_core_variant_maps_to_its_class() {

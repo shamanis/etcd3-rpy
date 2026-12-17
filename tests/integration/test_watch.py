@@ -15,9 +15,12 @@ import pytest
 
 from etcd3_rpy import (
     AsyncClient,
+    EtcdAuthFailed,
     EtcdCompacted,
     EtcdWatchInterrupted,
 )
+
+from _etcd_auth import Gateway
 
 pytestmark = pytest.mark.integration
 
@@ -643,3 +646,43 @@ def test_sync_with_block_and_stop_iteration(etcd_url: str) -> None:
                 stream.__next__()
 
     scenario()
+
+# --- A watch refused by access control (auth change, 2.3): the refusal is
+# --- the error of the `watch` call itself, never a silent stream. The
+# --- permission-denied refusal of a credentialed user is covered by the
+# --- auth token tests, which can connect with credentials.
+
+
+def test_watch_without_credentials_fails_the_call(auth_etcd_url: str) -> None:
+    """A client without credentials cannot create a watcher: etcd refuses
+    the creation in-band, and the refusal must raise in the call."""
+    async def scenario() -> None:
+        async with await AsyncClient.connect([auth_etcd_url]) as client:
+            with pytest.raises(EtcdAuthFailed) as excinfo:
+                await client.watch.watch(b"w/x")
+            assert excinfo.value.code == "INVALID_ARGUMENT"
+
+    asyncio.run(scenario())
+
+def test_watch_denied_by_permissions_fails_the_call(auth_etcd_url: str) -> None:
+    """bob reads only under `r/`: his watch on `w/x` is refused in-band and
+    must raise in the call; his watch on `r/x` works and delivers."""
+
+    async def scenario() -> None:
+        gateway = Gateway(auth_etcd_url)
+        async with await AsyncClient.connect(
+            [auth_etcd_url], user="bob", password="bobpw"
+        ) as bob:
+            with pytest.raises(EtcdAuthFailed) as excinfo:
+                await bob.watch.watch(b"w/x")
+            assert excinfo.value.code == "PERMISSION_DENIED"
+
+            # A key under bob's own readable prefix, written by root.
+            key = f"r/test/{uuid4().hex}".encode()
+            stream = await bob.watch.watch(key)
+            async with stream:
+                assert gateway.put(key, b"v")[0]
+                event = await stream.__anext__()
+                assert event.kv is not None and event.kv.value == b"v"
+
+    asyncio.run(scenario())

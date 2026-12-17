@@ -4,8 +4,8 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use etcd3_rpy_core::model::{
-    Event, GetResponse, KeyValue, LeaseGrantResponse, LeaseKeepAliveResponse,
-    LeaseTimeToLiveResponse, TxnResponse,
+    AuthResponse, Event, GetResponse, KeyValue, LeaseGrantResponse, LeaseKeepAliveResponse,
+    LeaseTimeToLiveResponse, RoleGetResponse, TxnResponse, UserGetResponse,
 };
 
 fn sample_kv() -> etcd_client::KeyValue {
@@ -211,12 +211,41 @@ fn bench_txn_response_conversion(c: &mut Criterion) {
     });
 }
 
+fn bench_auth_conversions(c: &mut Criterion) {
+    let header = Some(etcd_client::proto::PbResponseHeader {
+        cluster_id: 1,
+        member_id: 2,
+        revision: 3,
+        raft_term: 4,
+    });
+    let user_get = etcd_client::UserGetResponse(etcd_client::proto::PbAuthUserGetResponse {
+        header,
+        roles: Vec::new(),
+    });
+    let role_get = etcd_client::RoleGetResponse(etcd_client::proto::PbAuthRoleGetResponse {
+        header,
+        perm: Vec::new(),
+    });
+    let enable =
+        etcd_client::AuthEnableResponse(etcd_client::proto::PbAuthEnableResponse { header });
+    c.bench_function("auth_conversion/user_get", |b| {
+        b.iter(|| UserGetResponse::from(user_get.clone()))
+    });
+    c.bench_function("auth_conversion/role_get", |b| {
+        b.iter(|| RoleGetResponse::from(role_get.clone()))
+    });
+    c.bench_function("auth_conversion/header_only", |b| {
+        b.iter(|| AuthResponse::from(enable.clone()))
+    });
+}
+
 criterion_group!(
     benches,
     bench_kv_conversion,
     bench_event_conversion,
     bench_get_response_conversion,
     bench_txn_response_conversion,
-    bench_lease_conversions
+    bench_lease_conversions,
+    bench_auth_conversions
 );
 criterion_main!(benches);

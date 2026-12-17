@@ -11,11 +11,13 @@ use pyo3::prelude::*;
 use pyo3::types::PyType;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
+use crate::auth::{AsyncAuth, Auth};
 use crate::bridge::future_into_py;
 use crate::kv::{AsyncKv, Kv};
 use crate::lease::{AsyncLease, Lease};
 use crate::runtime::block_on_detached;
 use crate::watch::{AsyncWatch, Watch};
+use etcd3_rpy_core::auth::Credentials;
 
 /// The async client.
 #[gen_stub_pyclass]
@@ -30,11 +32,14 @@ pub(crate) struct AsyncClient {
 impl AsyncClient {
     /// Open a connection to one or more etcd endpoints.
     ///
-    /// The connection is lazy: `connect` validates the addresses, and the
-    /// first operation talks to etcd. When etcd is unreachable at that
-    /// moment the operation fails; the same client keeps working once etcd
-    /// is back.
+    /// Without credentials the connection is lazy: `connect` validates the
+    /// addresses, and the first operation talks to etcd. With `user` and
+    /// `password` the single authentication RPC runs inside `connect` —
+    /// rejected credentials are `EtcdAuthFailed` right there, an
+    /// unreachable etcd `EtcdUnavailable`. The token stays inside the
+    /// library: it is attached and renewed on its own.
     #[classmethod]
+    #[pyo3(signature = (endpoints, *, user=None, password=None))]
     #[gen_stub(override_return_type(
         type_repr = "typing.Awaitable[AsyncClient]",
         imports = ("typing"),
@@ -43,10 +48,14 @@ impl AsyncClient {
         _cls: &Bound<'py, PyType>,
         py: Python<'py>,
         endpoints: Vec<String>,
+        user: Option<String>,
+        password: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let credentials = Credentials::validate(user.as_deref(), password.as_deref())
+            .map_err(crate::exceptions::map_core_error)?;
         future_into_py(py, async move {
             let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
-            let client = CoreClient::connect(&refs).await?;
+            let client = CoreClient::connect(&refs, credentials).await?;
             Ok(AsyncClient {
                 core: Arc::new(client),
             })
@@ -83,6 +92,13 @@ impl AsyncClient {
     #[getter]
     fn lease(&self) -> AsyncLease {
         AsyncLease::new(self.core.clone())
+    }
+
+    /// Auth operations: authentication on and off, users, roles,
+    /// permissions.
+    #[getter]
+    fn auth(&self) -> AsyncAuth {
+        AsyncAuth::new(self.core.clone())
     }
 
     fn __aiter__(&self) -> Self {
@@ -136,19 +152,26 @@ pub(crate) struct Client {
 impl Client {
     /// Open a connection to one or more etcd endpoints.
     ///
-    /// The connection is lazy: `connect` validates the addresses, and the
-    /// first operation talks to etcd. When etcd is unreachable at that
-    /// moment the operation fails; the same client keeps working once etcd
-    /// is back.
+    /// Without credentials the connection is lazy: `connect` validates the
+    /// addresses, and the first operation talks to etcd. With `user` and
+    /// `password` the single authentication RPC runs inside `connect` —
+    /// rejected credentials are `EtcdAuthFailed` right there, an
+    /// unreachable etcd `EtcdUnavailable`. The token stays inside the
+    /// library: it is attached and renewed on its own.
     #[classmethod]
+    #[pyo3(signature = (endpoints, *, user=None, password=None))]
     fn connect(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         endpoints: Vec<String>,
+        user: Option<String>,
+        password: Option<String>,
     ) -> PyResult<Client> {
+        let credentials = Credentials::validate(user.as_deref(), password.as_deref())
+            .map_err(crate::exceptions::map_core_error)?;
         block_on_detached(py, async move {
             let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
-            let client = CoreClient::connect(&refs).await?;
+            let client = CoreClient::connect(&refs, credentials).await?;
             Ok(Client {
                 core: Arc::new(client),
             })
@@ -177,6 +200,13 @@ impl Client {
     #[getter]
     fn lease(&self) -> Lease {
         Lease::new(self.core.clone())
+    }
+
+    /// Auth operations: authentication on and off, users, roles,
+    /// permissions.
+    #[getter]
+    fn auth(&self) -> Auth {
+        Auth::new(self.core.clone())
     }
 
     fn __enter__(&self) -> Self {

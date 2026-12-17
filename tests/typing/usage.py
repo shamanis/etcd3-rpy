@@ -239,6 +239,64 @@ def hold_registration_alive_sync(endpoints: list[str], key: bytes) -> bool:
         return renewed
 
 
+async def manage_access_store(endpoint: str) -> None:
+    """The Auth sub-API with credentials at connect: the manager enables
+    authentication, adds a user and a role, reads the stored permission.
+    Nothing here talks to a real etcd; the goal is the typed surface."""
+    from etcd3_rpy import (
+        AsyncClient,
+        AuthResponse,
+        Permission,
+        RoleGetResponse,
+        UserGetResponse,
+    )
+
+    async with await AsyncClient.connect(
+        [endpoint], user="root", password="rootpw"
+    ) as root_client:
+        enabled: AuthResponse = await root_client.auth.enable()
+        assert enabled.header.revision >= 0
+        added: AuthResponse = await root_client.auth.user_add("app", "appw")
+        assert added.header.revision >= 0
+        await root_client.auth.role_add("writer")
+        await root_client.auth.role_grant_permission(
+            "writer", b"w/", "READWRITE", prefix=True
+        )
+        await root_client.auth.role_grant_permission(
+            "writer", b"w/", "READWRITE", range_end=b"w0"
+        )
+        await root_client.auth.user_grant_role("app", "writer")
+        user: UserGetResponse = await root_client.auth.user_get("app")
+        roles: list[str] = user.roles
+        assert roles == ["writer"]
+        role: RoleGetResponse = await root_client.auth.role_get("writer")
+        perms: list[Permission] = role.permissions
+        for perm in perms:
+            kind: str = perm.perm_type
+            key: bytes = perm.key
+            end: bytes = perm.range_end
+            assert isinstance(kind, str) and isinstance(key, bytes)
+        names: list[str] = await root_client.auth.user_list()
+        assert "root" in names
+
+
+def manage_access_store_sync(endpoint: str) -> None:
+    """The sync twin of the Auth sub-API."""
+    from etcd3_rpy import AuthResponse, Client, Permission
+
+    with Client.connect([endpoint], user="root", password="rootpw") as root:
+        disabled: AuthResponse = root.auth.disable()
+        assert disabled.header.revision >= 0
+        names: list[str] = root.auth.user_list()
+        assert isinstance(names, list)
+        role: Permission | None = None
+        perms = root.auth.role_get("writer").permissions
+        if perms:
+            role = perms[0]
+            assert isinstance(role.key, bytes)
+
+
+
 def main() -> None:
     # The file is a type-checking fixture; running it only proves the
     # stubs install and import. No etcd is implied at these addresses.
@@ -255,6 +313,8 @@ def main() -> None:
             hold_registration_alive(["http://127.0.0.1:2379"], b"typing/lease", b"v")
         )
         hold_registration_alive_sync(["http://127.0.0.1:2379"], b"typing/lease")
+        asyncio.run(manage_access_store("http://127.0.0.1:2379"))
+        manage_access_store_sync("http://127.0.0.1:2379")
     except EtcdError:
         pass
 

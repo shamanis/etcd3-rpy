@@ -4,12 +4,15 @@
 import builtins
 import typing
 __all__ = [
+    "AsyncAuth",
     "AsyncClient",
     "AsyncKeepAliveStream",
     "AsyncKv",
     "AsyncLease",
     "AsyncWatch",
     "AsyncWatchStream",
+    "Auth",
+    "AuthResponse",
     "Client",
     "CompactionResponse",
     "Compare",
@@ -24,16 +27,85 @@ __all__ = [
     "LeaseKeepAliveResponse",
     "LeaseRevokeResponse",
     "LeaseTimeToLiveResponse",
+    "Permission",
     "PutResponse",
     "ResponseHeader",
+    "RoleGetResponse",
     "TxnOp",
     "TxnResponse",
+    "UserGetResponse",
     "Watch",
     "WatchStream",
     "configure",
     "prefix_range_end",
     "version",
 ]
+
+@typing.final
+class AsyncAuth:
+    r"""
+    The async Auth sub-API.
+    """
+    def enable(self) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Enable authentication cluster-wide; `root` with the `root` role must exist. Repeated calls are not errors.
+        """
+    def disable(self) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Disable authentication cluster-wide. Repeated calls are not errors.
+        """
+    def user_add(self, name: builtins.str, password: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Create a user with a password. A duplicate name is `EtcdRequestError`.
+        """
+    def user_get(self, name: builtins.str) -> typing.Awaitable[UserGetResponse]:
+        r"""
+        Read a user's roles. A user may read their own entry without the `root` role.
+        """
+    def user_list(self) -> typing.Awaitable[list[str]]:
+        r"""
+        The names of every user; requires the `root` role.
+        """
+    def user_delete(self, name: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Delete a user. A missing name is `EtcdRequestError`.
+        """
+    def user_change_password(self, name: builtins.str, password: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Change a user's password; the user's outstanding tokens stop working.
+        """
+    def user_grant_role(self, name: builtins.str, role: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Grant a role to a user; granting an already held role is not an error.
+        """
+    def user_revoke_role(self, name: builtins.str, role: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Revoke a role from a user; a role the user does not hold is `EtcdRequestError`.
+        """
+    def role_add(self, name: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Create a role with no permissions. A duplicate name is `EtcdRequestError`.
+        """
+    def role_get(self, name: builtins.str) -> typing.Awaitable[RoleGetResponse]:
+        r"""
+        Read a role's stored permissions. A user may read a role they hold without the `root` role.
+        """
+    def role_list(self) -> typing.Awaitable[list[str]]:
+        r"""
+        The names of every role; requires the `root` role.
+        """
+    def role_delete(self, name: builtins.str) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Delete a role — it disappears from every user holding it.
+        """
+    def role_grant_permission(self, name: builtins.str, key: builtins.bytes, perm_type: builtins.str, *, range_end: builtins.bytes = b'', prefix: builtins.bool = False) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Grant a permission of `perm_type` (`READ`, `WRITE`, `READWRITE`) on one key, a range, a prefix or every key from the key.
+        """
+    def role_revoke_permission(self, name: builtins.str, key: builtins.bytes, *, range_end: builtins.bytes = b'', prefix: builtins.bool = False) -> typing.Awaitable[AuthResponse]:
+        r"""
+        Revoke the permission on exactly this key and range end — the same selectors as the grant.
+        """
 
 @typing.final
 class AsyncClient:
@@ -55,15 +127,23 @@ class AsyncClient:
         r"""
         Lease operations.
         """
+    @property
+    def auth(self) -> AsyncAuth:
+        r"""
+        Auth operations: authentication on and off, users, roles,
+        permissions.
+        """
     @classmethod
-    def connect(cls, endpoints: typing.Sequence[builtins.str]) -> typing.Awaitable[AsyncClient]:
+    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None) -> typing.Awaitable[AsyncClient]:
         r"""
         Open a connection to one or more etcd endpoints.
         
-        The connection is lazy: `connect` validates the addresses, and the
-        first operation talks to etcd. When etcd is unreachable at that
-        moment the operation fails; the same client keeps working once etcd
-        is back.
+        Without credentials the connection is lazy: `connect` validates the
+        addresses, and the first operation talks to etcd. With `user` and
+        `password` the single authentication RPC runs inside `connect` —
+        rejected credentials are `EtcdAuthFailed` right there, an
+        unreachable etcd `EtcdUnavailable`. The token stays inside the
+        library: it is attached and renewed on its own.
         """
     def close(self) -> typing.Awaitable[None]:
         r"""
@@ -231,6 +311,84 @@ class AsyncWatchStream:
     def __aexit__(self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any) -> typing.Awaitable[None]: ...
 
 @typing.final
+class Auth:
+    r"""
+    The synchronous Auth sub-API: the same methods as [`AsyncAuth`],
+    without `await`.
+    """
+    def enable(self) -> AuthResponse:
+        r"""
+        Enable authentication cluster-wide; `root` with the `root` role must exist. Repeated calls are not errors.
+        """
+    def disable(self) -> AuthResponse:
+        r"""
+        Disable authentication cluster-wide. Repeated calls are not errors.
+        """
+    def user_add(self, name: builtins.str, password: builtins.str) -> AuthResponse:
+        r"""
+        Create a user with a password. A duplicate name is `EtcdRequestError`.
+        """
+    def user_get(self, name: builtins.str) -> UserGetResponse:
+        r"""
+        Read a user's roles. A user may read their own entry without the `root` role.
+        """
+    def user_list(self) -> builtins.list[builtins.str]:
+        r"""
+        The names of every user; requires the `root` role.
+        """
+    def user_delete(self, name: builtins.str) -> AuthResponse:
+        r"""
+        Delete a user. A missing name is `EtcdRequestError`.
+        """
+    def user_change_password(self, name: builtins.str, password: builtins.str) -> AuthResponse:
+        r"""
+        Change a user's password; the user's outstanding tokens stop working.
+        """
+    def user_grant_role(self, name: builtins.str, role: builtins.str) -> AuthResponse:
+        r"""
+        Grant a role to a user; granting an already held role is not an error.
+        """
+    def user_revoke_role(self, name: builtins.str, role: builtins.str) -> AuthResponse:
+        r"""
+        Revoke a role from a user; a role the user does not hold is `EtcdRequestError`.
+        """
+    def role_add(self, name: builtins.str) -> AuthResponse:
+        r"""
+        Create a role with no permissions. A duplicate name is `EtcdRequestError`.
+        """
+    def role_get(self, name: builtins.str) -> RoleGetResponse:
+        r"""
+        Read a role's stored permissions. A user may read a role they hold without the `root` role.
+        """
+    def role_list(self) -> builtins.list[builtins.str]:
+        r"""
+        The names of every role; requires the `root` role.
+        """
+    def role_delete(self, name: builtins.str) -> AuthResponse:
+        r"""
+        Delete a role — it disappears from every user holding it.
+        """
+    def role_grant_permission(self, name: builtins.str, key: builtins.bytes, perm_type: builtins.str, *, range_end: builtins.bytes = b'', prefix: builtins.bool = False) -> AuthResponse:
+        r"""
+        Grant a permission of `perm_type` (`READ`, `WRITE`, `READWRITE`) on one key, a range, a prefix or every key from the key.
+        """
+    def role_revoke_permission(self, name: builtins.str, key: builtins.bytes, *, range_end: builtins.bytes = b'', prefix: builtins.bool = False) -> AuthResponse:
+        r"""
+        Revoke the permission on exactly this key and range end — the same selectors as the grant.
+        """
+
+@typing.final
+class AuthResponse:
+    r"""
+    The response of an Auth management operation that carries nothing but
+    the header.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class Client:
     r"""
     The synchronous client: the same methods as [`AsyncClient`], without
@@ -251,15 +409,23 @@ class Client:
         r"""
         Lease operations.
         """
+    @property
+    def auth(self) -> Auth:
+        r"""
+        Auth operations: authentication on and off, users, roles,
+        permissions.
+        """
     @classmethod
-    def connect(cls, endpoints: typing.Sequence[builtins.str]) -> Client:
+    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None) -> Client:
         r"""
         Open a connection to one or more etcd endpoints.
         
-        The connection is lazy: `connect` validates the addresses, and the
-        first operation talks to etcd. When etcd is unreachable at that
-        moment the operation fails; the same client keeps working once etcd
-        is back.
+        Without credentials the connection is lazy: `connect` validates the
+        addresses, and the first operation talks to etcd. With `user` and
+        `password` the single authentication RPC runs inside `connect` —
+        rejected credentials are `EtcdAuthFailed` right there, an
+        unreachable etcd `EtcdUnavailable`. The token stays inside the
+        library: it is attached and renewed on its own.
         """
     def close(self) -> None:
         r"""
@@ -574,6 +740,31 @@ class LeaseTimeToLiveResponse:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class Permission:
+    r"""
+    One stored permission of a role: exactly what etcd keeps — the type,
+    the key and the range end. `perm_type` is `"READ"`, `"WRITE"` or
+    `"READWRITE"`, or the decimal number for a type a third-party client
+    stored.
+    """
+    @property
+    def perm_type(self) -> builtins.str:
+        r"""
+        The permission type: `"READ"`, `"WRITE"`, `"READWRITE"`, or a
+        decimal number for an undefined stored type.
+        """
+    @property
+    def key(self) -> builtins.bytes: ...
+    @property
+    def range_end(self) -> builtins.bytes:
+        r"""
+        `""` for a single key, the computed prefix end for a prefix,
+        the zero byte for "every key from the key".
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class PutResponse:
     r"""
     The response to a put.
@@ -601,6 +792,21 @@ class ResponseHeader:
     def revision(self) -> builtins.int: ...
     @property
     def raft_term(self) -> builtins.int: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class RoleGetResponse:
+    r"""
+    The stored permissions of a role, as `role_get` returns them.
+    """
+    @property
+    def permissions(self) -> builtins.list[Permission]:
+        r"""
+        The permissions in their stored form.
+        """
+    @property
+    def header(self) -> ResponseHeader: ...
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
@@ -657,6 +863,21 @@ class TxnResponse:
         `GetResponse`, `DeleteResponse`, or a nested `TxnResponse` on the
         place of a nested transaction.
         """
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class UserGetResponse:
+    r"""
+    The roles of a user, as `user_get` returns them.
+    """
+    @property
+    def roles(self) -> builtins.list[builtins.str]:
+        r"""
+        The roles the user holds.
+        """
+    @property
+    def header(self) -> ResponseHeader: ...
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 

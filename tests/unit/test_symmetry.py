@@ -40,7 +40,14 @@ def _members(cls: type) -> set[str]:
 
 def test_clients_expose_the_same_public_methods() -> None:
     assert _public_names(etcd3_rpy.Client) == _public_names(etcd3_rpy.AsyncClient)
-    assert _public_names(etcd3_rpy.Client) == {"connect", "close", "kv", "watch", "lease"}
+    assert _public_names(etcd3_rpy.Client) == {
+        "connect",
+        "close",
+        "kv",
+        "watch",
+        "lease",
+        "auth",
+    }
 
 
 def test_clients_expose_their_protocol_dunders() -> None:
@@ -192,7 +199,9 @@ def test_watch_takes_only_the_key_positionally() -> None:
             assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, name
 
 
-def test_client_connect_takes_endpoints() -> None:
+def test_client_connect_takes_endpoints_and_optional_credentials() -> None:
     for cls in (etcd3_rpy.Client, etcd3_rpy.AsyncClient):
-        params = list(inspect.signature(cls.connect).parameters)
-        assert params == ["endpoints"], (cls, params)
+        parameters = inspect.signature(cls.connect).parameters
+        assert list(parameters) == ["endpoints", "user", "password"], (cls, list(parameters))
+        assert parameters["user"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters["password"].kind is inspect.Parameter.KEYWORD_ONLY
