@@ -1,34 +1,45 @@
 //! The client of the core: connects to etcd, performs KV operations and
 //! starts watch streams.
 //!
-//! The connection is lazy, as the client crate builds it: `connect` only
-//! validates and parses, and the first operation reports a dead etcd as
-//! [`Error::Unavailable`]. Methods take `&self` and clone the cheap
-//! underlying sub-client per call, so one client object serves concurrent
-//! tasks and threads. Closing drops the underlying client; operations in
-//! flight finish on their clones.
+//! The connection is lazy when the client has no credentials: `connect`
+//! only validates and parses, and the first operation reports a dead etcd
+//! as [`Error::Unavailable`]. With credentials `connect` authenticates
+//! right away — the single `Authenticate` RPC is the price of an unusable
+//! password being visible at start. Methods take `&self` and clone the
+//! cheap underlying sub-client per call, so one client object serves
+//! concurrent tasks and threads; the keep-alive tasks hold the shared
+//! state to re-authenticate and reopen their exchange when the token
+//! stops being accepted. Closing drops the underlying client; operations
+//! in flight finish on their clones.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use etcd_client;
 use etcd_client::Client as CrateClient;
 
 use std::time::Duration;
 
-use crate::error::Error;
+use crate::auth::{Credentials, build_permission, revoke_options, validate_name};
+use crate::error::{Error, is_stale_token};
 use crate::kv::{CompactionOptions, DeleteOptions, GetOptions, PutOptions};
 use crate::lease::{
     grant_options, time_to_live_options, validate_grant_id, validate_interval, validate_lease_id,
     validate_ttl,
 };
 use crate::model::{
-    CompactionResponse, DeleteResponse, GetResponse, KeyValue, LeaseGrantResponse,
-    LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse, PutResponse, TxnResponse,
+    AuthResponse, CompactionResponse, DeleteResponse, GetResponse, KeyValue, LeaseGrantResponse,
+    LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse, PutResponse,
+    RoleGetResponse, TxnResponse, UserGetResponse,
 };
 use crate::process::ProcessGuard;
+use crate::range::validate_range;
 use crate::stream::{
-    CrateExchange, CrateSource, EventStream, KEEP_ALIVE_BUFFER_LIMIT, KeepAliveStream, confirm,
+    CrateExchange, CrateSource, EventStream, KEEP_ALIVE_BUFFER_LIMIT, KeepAliveStream, LeaseOpener,
+    confirm,
 };
 use crate::txn::Txn;
 use crate::watch::WatchOptions;
@@ -42,9 +53,117 @@ const KEEP_ALIVE_INTERVAL_DIVISOR: f64 = 3.0;
 /// and safely below the panicking range of a duration.
 const MAX_KEEP_ALIVE_INTERVAL: f64 = 100_000_000.0;
 
+/// The parts of a client the operations and the keep-alive tasks share:
+/// the connection slot, the credentials, and the serialized token refresh.
+/// The keep-alive loop holds a clone of this state to re-authenticate and
+/// reopen its exchange without a client handle.
+pub(crate) struct ClientState {
+    inner: Mutex<Option<CrateClient>>,
+    credentials: Option<Credentials>,
+    /// Serializes re-authentication: concurrent stale-token failures
+    /// refresh once.
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// Bumped after every successful refresh; a waiter whose call began
+    /// before a refresh skips its own — the token is already fresh.
+    refresh_generation: AtomicU64,
+}
+
+impl ClientState {
+    /// A cheap clone of the KV sub-client; [`Error::ClientClosed`] when
+    /// the underlying client is already gone.
+    pub(crate) fn kv_client(&self) -> Result<etcd_client::KvClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.kv_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the watch sub-client.
+    pub(crate) fn watch_client(&self) -> Result<etcd_client::WatchClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.watch_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the lease sub-client.
+    pub(crate) fn lease_client(&self) -> Result<etcd_client::LeaseClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.lease_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the auth sub-client.
+    pub(crate) fn auth_client(&self) -> Result<etcd_client::AuthClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.auth_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// The client of the state has a slot and credentials on file — the
+    /// two things a stale-token recovery needs.
+    pub(crate) fn recoverable(&self) -> bool {
+        self.credentials.is_some() && self.inner.lock().unwrap().is_some()
+    }
+
+    /// Re-authenticate with the stored credentials. Concurrent callers
+    /// serialize; one whose call started before an already-finished
+    /// refresh skips its own — the token is fresh enough for its retry.
+    ///
+    /// # Errors
+    /// [`Error::ClientClosed`] without a connection; the failure of the
+    /// `Authenticate` call otherwise (a changed password is
+    /// [`Error::AuthFailed`]).
+    pub(crate) async fn refresh_token(&self) -> Result<(), Error> {
+        let generation_before = self.refresh_generation.load(Ordering::SeqCst);
+        let _permit = self.refresh_lock.lock().await;
+        if self.refresh_generation.load(Ordering::SeqCst) != generation_before {
+            return Ok(());
+        }
+        let client = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .as_ref()
+                .map(Clone::clone)
+                .ok_or(Error::ClientClosed)?
+        };
+        client.refresh_token().await.map_err(Error::from)?;
+        self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Run `call`, and on a stale-token failure — the token expired, was
+    /// lost in a restart or an auth toggle, or went stale in the JWT mode
+    /// — re-authenticate with the stored credentials and run it once more.
+    /// The result of the retry is the caller's answer; a second stale
+    /// token is not retried.
+    // The explicit `'a` ties the boxed futures of both `call()` invocations
+    // to the borrow of `self`; clippy's elision lint does not see the second
+    // use through the `impl Fn` argument.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) async fn with_token_retry<'a, T>(
+        &'a self,
+        call: impl Fn() -> Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>,
+    ) -> Result<T, Error> {
+        match call().await {
+            Err(err) if is_stale_token(&err) && self.recoverable() => {
+                self.refresh_token().await?;
+                call().await
+            }
+            outcome => outcome,
+        }
+    }
+}
+
 /// A connection to etcd.
 pub struct Client {
-    inner: Mutex<Option<CrateClient>>,
+    state: Arc<ClientState>,
     guard: ProcessGuard,
     closed: AtomicBool,
 }
@@ -52,24 +171,42 @@ pub struct Client {
 impl Client {
     /// Open a connection to one or more etcd endpoints.
     ///
-    /// No traffic happens here: the endpoints are validated and parsed, and
-    /// the actual connection is established by the first operation. When
-    /// etcd is unreachable at that moment the operation returns
-    /// [`Error::Unavailable`]; the same client keeps working once etcd is
-    /// back, without reconnecting by hand.
+    /// Without credentials nothing happens here: the endpoints are
+    /// validated and parsed, and the actual connection is established by
+    /// the first operation. When etcd is unreachable at that moment the
+    /// operation returns [`Error::Unavailable`]; the same client keeps
+    /// working once etcd is back, without reconnecting by hand.
+    ///
+    /// With credentials the single `Authenticate` RPC runs inside
+    /// `connect`: rejected credentials are [`Error::AuthFailed`] there,
+    /// an unreachable etcd [`Error::Unavailable`].
     ///
     /// # Errors
     /// An empty endpoint list or an unparsable address is an
-    /// [`Error::InvalidArgument`].
-    pub async fn connect(endpoints: &[&str]) -> Result<Self, Error> {
+    /// [`Error::InvalidArgument`]; the authentication failure of the
+    /// eager connect maps per the error module.
+    pub async fn connect(
+        endpoints: &[&str],
+        credentials: Option<Credentials>,
+    ) -> Result<Self, Error> {
         if endpoints.is_empty() {
             return Err(Error::InvalidArgument(
                 "at least one endpoint address is required".to_string(),
             ));
         }
-        let inner = CrateClient::connect(endpoints.to_vec(), None).await?;
+        let options = credentials.as_ref().map(|c| {
+            etcd_client::ConnectOptions::new()
+                .with_user(c.user.clone(), c.password.clone())
+                .with_auto_token_refresh(true)
+        });
+        let inner = CrateClient::connect(endpoints.to_vec(), options).await?;
         Ok(Self {
-            inner: Mutex::new(Some(inner)),
+            state: Arc::new(ClientState {
+                inner: Mutex::new(Some(inner)),
+                credentials,
+                refresh_lock: tokio::sync::Mutex::new(()),
+                refresh_generation: AtomicU64::new(0),
+            }),
             guard: ProcessGuard::new(),
             closed: AtomicBool::new(false),
         })
@@ -99,8 +236,17 @@ impl Client {
             ));
         }
         options.validate(&value)?;
-        let mut kv = self.kv_client()?;
-        let response = kv.put(key, value, Some(options.to_crate())).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.put(key.clone(), value.clone(), Some(options.to_crate()))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(PutResponse::from(response))
     }
 
@@ -130,8 +276,17 @@ impl Client {
             ));
         }
         options.validate(&key)?;
-        let mut kv = self.kv_client()?;
-        let response = kv.get(key, Some(options.to_crate())).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.get(key.clone(), Some(options.to_crate()))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(response.kvs().first().map(KeyValue::from))
     }
 
@@ -155,8 +310,17 @@ impl Client {
             ));
         }
         options.validate(&key)?;
-        let mut kv = self.kv_client()?;
-        let response = kv.get(key, Some(options.to_crate())).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.get(key.clone(), Some(options.to_crate()))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(GetResponse::from(response))
     }
 
@@ -181,8 +345,17 @@ impl Client {
             ));
         }
         options.validate(&key)?;
-        let mut kv = self.kv_client()?;
-        let response = kv.delete(key, Some(options.to_crate())).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.delete(key.clone(), Some(options.to_crate()))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(DeleteResponse::from(response))
     }
 
@@ -203,8 +376,17 @@ impl Client {
                 "compaction `revision` must be a positive revision".to_string(),
             ));
         }
-        let mut kv = self.kv_client()?;
-        let response = kv.compact(revision, Some(options.to_crate())).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.compact(revision, Some(options.to_crate()))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(CompactionResponse::from(response))
     }
 
@@ -221,8 +403,15 @@ impl Client {
     pub async fn txn(&self, txn: Txn) -> Result<TxnResponse, Error> {
         self.check_usable()?;
         txn.validate()?;
-        let mut kv = self.kv_client()?;
-        let response = kv.txn(txn.to_crate()).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut kv = self.state.kv_client()?;
+                    kv.txn(txn.to_crate()).await.map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(TxnResponse::from(response))
     }
 
@@ -239,8 +428,18 @@ impl Client {
         self.check_usable()?;
         validate_ttl(ttl)?;
         validate_grant_id(lease_id)?;
-        let mut lease = self.lease_client()?;
-        let response = lease.grant(ttl, grant_options(lease_id)).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut lease = self.state.lease_client()?;
+                    lease
+                        .grant(ttl, grant_options(lease_id))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(LeaseGrantResponse::from(response))
     }
 
@@ -253,8 +452,15 @@ impl Client {
     pub async fn revoke(&self, id: i64) -> Result<LeaseRevokeResponse, Error> {
         self.check_usable()?;
         validate_lease_id(id)?;
-        let mut lease = self.lease_client()?;
-        let response = lease.revoke(id).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut lease = self.state.lease_client()?;
+                    lease.revoke(id).await.map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(LeaseRevokeResponse::from(response))
     }
 
@@ -274,8 +480,18 @@ impl Client {
     ) -> Result<Option<LeaseTimeToLiveResponse>, Error> {
         self.check_usable()?;
         validate_lease_id(id)?;
-        let mut lease = self.lease_client()?;
-        let response = lease.time_to_live(id, time_to_live_options(keys)).await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut lease = self.state.lease_client()?;
+                    lease
+                        .time_to_live(id, time_to_live_options(keys))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
         let converted = LeaseTimeToLiveResponse::from(response);
         if converted.ttl < 0 {
             Ok(None)
@@ -291,8 +507,15 @@ impl Client {
     /// Failures of etcd map per the error module.
     pub async fn leases(&self) -> Result<Vec<i64>, Error> {
         self.check_usable()?;
-        let mut lease = self.lease_client()?;
-        let response = lease.leases().await?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut lease = self.state.lease_client()?;
+                    lease.leases().await.map_err(Error::from)
+                })
+            })
+            .await?;
         Ok(response.leases().iter().map(|status| status.id()).collect())
     }
 
@@ -316,9 +539,12 @@ impl Client {
     /// [`Error::Unavailable`]). From then on a Rust task renews every
     /// `interval` seconds — by default a third of the granted TTL —
     /// without touching Python; the answers are buffered for the consumer.
-    /// The lease stops being renewed when the stream is closed or dropped;
-    /// a lost connection ends the stream with [`Error::Unavailable`] and
-    /// the library never resumes on its own.
+    /// When etcd stops accepting the token mid-stream, the task
+    /// re-authenticates and reopens the exchange itself; the stream ends
+    /// with [`Error::AuthFailed`] only when the credentials are no longer
+    /// valid, the right to renew is gone or the client is closed. A lost
+    /// connection ends the stream with [`Error::Unavailable`] and the
+    /// library never resumes on its own.
     ///
     /// # Errors
     /// A non-positive id or a non-positive, non-finite `interval` is an
@@ -334,9 +560,10 @@ impl Client {
     }
 
     /// The shared opening of `refresh` and `keep_alive`: validate, open
-    /// the crate's exchange (its first renewal doubles as the
-    /// confirmation), renew once more for the answer the crate would have
-    /// discarded, and start the renewal loop. Returns the stream and that
+    /// the crate's exchange under the stale-token retry (its first renewal
+    /// doubles as the confirmation), renew once more for the answer the
+    /// crate would have discarded, and start the renewal loop over a
+    /// reopener bound to the shared state. Returns the stream and that
     /// second answer — the first confirmation the caller sees.
     async fn open_keep_alive(
         &self,
@@ -345,34 +572,33 @@ impl Client {
     ) -> Result<(KeepAliveStream, LeaseKeepAliveResponse), Error> {
         self.check_usable()?;
         validate_lease_id(id)?;
-        let period = match interval {
+        let fixed_period = match interval {
             Some(value) => {
                 validate_interval(value)?;
                 Some(Duration::from_secs_f64(value.min(MAX_KEEP_ALIVE_INTERVAL)))
             }
             None => None,
         };
-        let mut lease = self.lease_client()?;
-        let (mut keeper, mut stream) = lease.keep_alive(id).await?;
-        keeper.keep_alive().await?;
-        let response = stream.message().await?.ok_or_else(|| {
-            Error::Unavailable("the keep-alive stream closed without a renewal".to_string())
-        })?;
-        if response.ttl() <= 0 {
-            return Err(Error::LeaseExpired {
-                message: format!("etcd reports the lease {id} as gone"),
-            });
-        }
-        let ttl = response.ttl();
-        let period = period
-            .unwrap_or_else(|| Duration::from_secs_f64(ttl as f64 / KEEP_ALIVE_INTERVAL_DIVISOR));
+        let (exchange, answer) = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async { open_keep_alive_exchange(&self.state, id).await })
+            })
+            .await?;
+        let period = fixed_period.unwrap_or_else(|| {
+            Duration::from_secs_f64(answer.ttl as f64 / KEEP_ALIVE_INTERVAL_DIVISOR)
+        });
         let mut renewal = KeepAliveStream::new(id);
-        renewal.spawn(
-            CrateExchange { keeper, stream },
+        renewal.spawn_reopenable(
+            exchange,
+            Some(Arc::new(LeaseOpener {
+                state: Arc::clone(&self.state),
+                id,
+            })),
             period,
             KEEP_ALIVE_BUFFER_LIMIT,
         );
-        Ok((renewal, LeaseKeepAliveResponse::from(response)))
+        Ok((renewal, answer))
     }
 
     /// Start a watch, confirmed by etcd.
@@ -380,12 +606,13 @@ impl Client {
     /// The call returns only after etcd has confirmed the watcher: a
     /// change made right after it is not missed, and the failures of the
     /// creation — etcd unreachable, the requested history already
-    /// compacted, the access denied — are the errors of this call. The
-    /// returned stream buffers events on the Rust side; the reader task
-    /// runs on the current tokio runtime and never calls back into the
-    /// caller. When the connection breaks, the stream ends with
-    /// [`Error::WatchInterrupted`] carrying the revision to resume from;
-    /// the library never reconnects on its own.
+    /// compacted, the access denied, the token stale — are the errors of
+    /// this call. A stale-token refusal is retried once after a
+    /// re-authentication. The returned stream buffers events on the Rust
+    /// side; the reader task runs on the current tokio runtime and never
+    /// calls back into the caller. When the connection breaks, the stream
+    /// ends with [`Error::WatchInterrupted`] carrying the revision to
+    /// resume from; the library never reconnects on its own.
     ///
     /// # Errors
     /// An empty key or unusable options are an [`Error::InvalidArgument`]
@@ -404,24 +631,343 @@ impl Client {
             ));
         }
         options.validate(&key)?;
-        let mut watch = self.watch_client()?;
-        let crate_options = options.to_crate();
-        let crate_stream = watch.watch(key, Some(crate_options)).await?;
-        let confirmed = confirm(CrateSource(crate_stream), options.start_revision).await?;
+        let start_revision = options.start_revision;
+        let confirmed = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut watch = self.state.watch_client()?;
+                    let crate_stream = watch.watch(key.clone(), Some(options.to_crate())).await?;
+                    confirm(CrateSource(crate_stream), start_revision).await
+                })
+            })
+            .await?;
         let mut stream = EventStream::new(confirmed.base);
         stream.prime(confirmed.events).await;
         stream.spawn(confirmed.stream);
         Ok(stream)
     }
 
+    // --- The Auth service: enabling and disabling authentication, users,
+    // --- roles, permissions. Every method validates before sending and
+    // --- runs under the stale-token retry; refusals of etcd — a missing
+    // --- user, a duplicate role, the root protections — map per the
+    // --- error module (`RequestRejected`, not `AuthFailed`).
+
+    /// Enable authentication cluster-wide; `root` with the implicit `root`
+    /// role must exist. Repeated calls are not errors.
+    pub async fn auth_enable(&self) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.auth_enable().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Disable authentication cluster-wide. Repeated calls are not errors.
+    pub async fn auth_disable(&self) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.auth_disable().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Create a user with a password. A duplicate name is
+    /// [`Error::RequestRejected`] with `FAILED_PRECONDITION`.
+    pub async fn auth_user_add(&self, name: &str, password: &str) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_add(name.to_string(), password.to_string(), None)
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Read a user's roles. A user may read their own entry without the
+    /// `root` role; reading another name is [`Error::AuthFailed`] with
+    /// `PERMISSION_DENIED`.
+    pub async fn auth_user_get(&self, name: &str) -> Result<UserGetResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_get(name.to_string()).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(UserGetResponse::from(response))
+    }
+
+    /// The names of every user; requires the `root` role.
+    pub async fn auth_user_list(&self) -> Result<Vec<String>, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_list().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.users().to_vec())
+    }
+
+    /// Delete a user. A missing name is [`Error::RequestRejected`] with
+    /// `FAILED_PRECONDITION`; deleting `root` while auth is enabled is
+    /// rejected by etcd's own protection.
+    pub async fn auth_user_delete(&self, name: &str) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_delete(name.to_string())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Change a user's password; the user's outstanding tokens stop
+    /// working.
+    pub async fn auth_user_change_password(
+        &self,
+        name: &str,
+        password: &str,
+    ) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_change_password(name.to_string(), password.to_string())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Grant a role to a user; granting an already held role is not an
+    /// error.
+    pub async fn auth_user_grant_role(
+        &self,
+        name: &str,
+        role: &str,
+    ) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        validate_name(role, "role")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_grant_role(name.to_string(), role.to_string())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Revoke a role from a user; a role the user does not hold is
+    /// [`Error::RequestRejected`] with `FAILED_PRECONDITION`.
+    pub async fn auth_user_revoke_role(
+        &self,
+        name: &str,
+        role: &str,
+    ) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "user")?;
+        validate_name(role, "role")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.user_revoke_role(name.to_string(), role.to_string())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Create a role with no permissions. A duplicate name is
+    /// [`Error::RequestRejected`] with `FAILED_PRECONDITION`.
+    pub async fn auth_role_add(&self, name: &str) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "role")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_add(name.to_string()).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Read a role's stored permissions. A user may read a role they hold
+    /// without the `root` role.
+    pub async fn auth_role_get(&self, name: &str) -> Result<RoleGetResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "role")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_get(name.to_string()).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(RoleGetResponse::from(response))
+    }
+
+    /// The names of every role; requires the `root` role.
+    pub async fn auth_role_list(&self) -> Result<Vec<String>, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_list().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.roles().to_vec())
+    }
+
+    /// Delete a role — it disappears from every user holding it, and the
+    /// permissions are gone immediately.
+    pub async fn auth_role_delete(&self, name: &str) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "role")?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_delete(name.to_string())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Grant a role a permission of `perm_type` (`READ`, `WRITE` or
+    /// `READWRITE`) on one key, a half-open range, a prefix or every key
+    /// from the key — the same selectors as a read. Granting over the same
+    /// key and range end replaces the type.
+    pub async fn auth_role_grant_permission(
+        &self,
+        name: &str,
+        key: &[u8],
+        perm_type: &str,
+        range_end: Option<&[u8]>,
+        prefix: bool,
+    ) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "role")?;
+        let permission = build_permission(key, perm_type, range_end, prefix)?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_grant_permission(name.to_string(), permission.clone())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
+    /// Revoke a role's permission on exactly this key and range end — the
+    /// same selectors as the grant computed them. A permission that does
+    /// not match is [`Error::RequestRejected`] with `FAILED_PRECONDITION`.
+    pub async fn auth_role_revoke_permission(
+        &self,
+        name: &str,
+        key: &[u8],
+        range_end: Option<&[u8]>,
+        prefix: bool,
+    ) -> Result<AuthResponse, Error> {
+        self.check_usable()?;
+        validate_name(name, "role")?;
+        if key.is_empty() {
+            return Err(Error::InvalidArgument(
+                "the permission `key` must not be empty".to_string(),
+            ));
+        }
+        validate_range(key, range_end, prefix)?;
+        let options = revoke_options(range_end, prefix);
+        let key = key.to_vec();
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut auth = self.state.auth_client()?;
+                    auth.role_revoke_permission(name.to_string(), key.clone(), options.clone())
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(AuthResponse::from(response))
+    }
+
     /// Close the client. Later operations return [`Error::ClientClosed`].
     ///
     /// The connection is closed by dropping the underlying client; calls
     /// already in flight hold clones and finish normally. Closing is
-    /// idempotent.
+    /// idempotent. An open keep-alive stream keeps renewing, but its
+    /// stale-token recovery has nothing to authenticate with any more.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.inner.lock().unwrap().take();
+        self.state.inner.lock().unwrap().take();
     }
 
     /// The checks every operation runs before touching the connection.
@@ -432,34 +978,32 @@ impl Client {
         }
         Ok(())
     }
+}
 
-    /// A cheap clone of the KV sub-client; [`Error::ClientClosed`] when the
-    /// underlying client is already gone.
-    fn kv_client(&self) -> Result<etcd_client::KvClient, Error> {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|c| c.kv_client())
-            .ok_or(Error::ClientClosed)
+/// Open the crate's keep-alive exchange for the lease: the crate sends the
+/// first renewal and consumes its answer, so one more renewal runs here
+/// for the confirmation the caller sees. A non-positive remaining TTL
+/// means the lease is gone. Both the opening and the recovery of the
+/// keep-alive loop use it.
+pub(crate) async fn open_keep_alive_exchange(
+    state: &ClientState,
+    id: i64,
+) -> Result<(CrateExchange, LeaseKeepAliveResponse), Error> {
+    let mut lease = state.lease_client()?;
+    let (mut keeper, mut stream) = lease.keep_alive(id).await?;
+    keeper.keep_alive().await?;
+    let response = stream.message().await?.ok_or_else(|| {
+        Error::Unavailable("the keep-alive stream closed without a renewal".to_string())
+    })?;
+    if response.ttl() <= 0 {
+        return Err(Error::LeaseExpired {
+            message: format!("etcd reports the lease {id} as gone"),
+        });
     }
-
-    /// A cheap clone of the watch sub-client.
-    fn watch_client(&self) -> Result<etcd_client::WatchClient, Error> {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|c| c.watch_client())
-            .ok_or(Error::ClientClosed)
-    }
-
-    /// A cheap clone of the lease sub-client.
-    fn lease_client(&self) -> Result<etcd_client::LeaseClient, Error> {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|c| c.lease_client())
-            .ok_or(Error::ClientClosed)
-    }
+    Ok((
+        CrateExchange { keeper, stream },
+        LeaseKeepAliveResponse::from(response),
+    ))
 }
 
 #[cfg(test)]
@@ -471,6 +1015,7 @@ mod tests {
     use crate::txn::{Txn, TxnOp};
     use crate::watch::WatchOptions;
     use std::future::Future;
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
@@ -497,21 +1042,94 @@ mod tests {
     /// because no operation ever reaches the wire in these cases.
     fn manual_client(guard: ProcessGuard, closed: bool) -> Client {
         Client {
-            inner: Mutex::new(None),
+            state: Arc::new(super::ClientState {
+                inner: Mutex::new(None),
+                credentials: None,
+                refresh_lock: tokio::sync::Mutex::new(()),
+                refresh_generation: std::sync::atomic::AtomicU64::new(0),
+            }),
             guard,
             closed: AtomicBool::new(closed),
         }
     }
 
     #[tokio::test]
+    async fn a_closed_client_rejects_every_auth_operation() {
+        let client = manual_client(ProcessGuard::new(), true);
+        type PendingCase<'a> =
+            std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+        let cases: Vec<PendingCase<'_>> = vec![
+            Box::pin(async { client.auth_enable().await.map(|_| ()) }),
+            Box::pin(async { client.auth_disable().await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_add("u", "p").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_get("u").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_list().await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_delete("u").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_change_password("u", "p").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_grant_role("u", "r").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_revoke_role("u", "r").await.map(|_| ()) }),
+            Box::pin(async { client.auth_role_add("r").await.map(|_| ()) }),
+            Box::pin(async { client.auth_role_get("r").await.map(|_| ()) }),
+            Box::pin(async { client.auth_role_list().await.map(|_| ()) }),
+            Box::pin(async { client.auth_role_delete("r").await.map(|_| ()) }),
+            Box::pin(async {
+                client
+                    .auth_role_grant_permission("r", b"k", "READ", None, false)
+                    .await
+                    .map(|_| ())
+            }),
+            Box::pin(async {
+                client
+                    .auth_role_revoke_permission("r", b"k", None, false)
+                    .await
+                    .map(|_| ())
+            }),
+        ];
+        for case in cases {
+            let err = expect_err(case).await;
+            assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_arguments_are_checked_before_any_connection() {
+        // A hand-built client without a connection: any early rejection
+        // proves the check ran before the wire.
+        let client = manual_client(ProcessGuard::new(), false);
+        let empty_user = expect_err(client.auth_user_add("", "p")).await;
+        assert!(matches!(empty_user, Error::InvalidArgument(_)));
+        let bad_role_name = expect_err(client.auth_user_grant_role("u", "")).await;
+        assert!(matches!(bad_role_name, Error::InvalidArgument(_)));
+        let empty_role_get = expect_err(client.auth_role_get("")).await;
+        assert!(matches!(empty_role_get, Error::InvalidArgument(_)));
+        let bad_perm_type =
+            expect_err(client.auth_role_grant_permission("r", b"k", "ADMIN", None, false)).await;
+        assert!(matches!(bad_perm_type, Error::InvalidArgument(_)));
+        let empty_key =
+            expect_err(client.auth_role_grant_permission("r", b"", "READ", None, false)).await;
+        assert!(matches!(empty_key, Error::InvalidArgument(_)));
+        let prefix_with_range =
+            expect_err(client.auth_role_grant_permission("r", b"k", "READ", Some(b"z"), true))
+                .await;
+        assert!(matches!(prefix_with_range, Error::InvalidArgument(_)));
+        let small_range =
+            expect_err(client.auth_role_grant_permission("r", b"k", "READ", Some(b"k"), false))
+                .await;
+        assert!(matches!(small_range, Error::InvalidArgument(_)));
+        let revoke_empty_key =
+            expect_err(client.auth_role_revoke_permission("r", b"", None, false)).await;
+        assert!(matches!(revoke_empty_key, Error::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
     async fn empty_endpoints_are_invalid_arguments() {
-        let err = expect_err(Client::connect(&[])).await;
+        let err = expect_err(Client::connect(&[], None)).await;
         assert!(matches!(err, Error::InvalidArgument(_)));
     }
 
     #[tokio::test]
     async fn unparsable_endpoint_is_invalid_argument() {
-        let err = expect_err(Client::connect(&["http://a b"])).await;
+        let err = expect_err(Client::connect(&["http://a b"], None)).await;
         assert!(matches!(err, Error::InvalidArgument(_)));
     }
 

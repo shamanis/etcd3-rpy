@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Authentication on both clients: `connect` accepts `user=` and
+  `password=` and performs the single `Authenticate` RPC itself — a
+  rejected password is `EtcdAuthFailed` right in `connect`, while
+  credential-less clients stay lazy. The token is never exposed; the
+  library attaches it to every request and, when etcd stops accepting it
+  (expired after an idle period, lost in a server restart or an
+  auth toggle, stale after an access-store change in the JWT mode),
+  re-authenticates with the stored credentials and retries the operation
+  once — unary calls, stream openings and the renewal stream alike. The
+  renewal stream reopens itself the same way and ends with
+  `EtcdAuthFailed` only when the credentials no longer work, the right to
+  renew was revoked or the client is closed.
+- The `auth` sub-API on both clients: `enable()`/`disable()` for
+  authentication itself, `user_add`/`user_get`/`user_list`/
+  `user_delete`/`user_change_password`/`user_grant_role`/
+  `user_revoke_role` for users, `role_add`/`role_get`/`role_list`/
+  `role_delete` for roles, and `role_grant_permission`/
+  `role_revoke_permission` with the read-style selectors (`range_end`,
+  `prefix`). Header-only operations return `AuthResponse`; `user_get`
+  returns `UserGetResponse` with `roles`; `role_get` returns
+  `RoleGetResponse` with stored `Permission` entries (`perm_type` as
+  `"READ"`/`"WRITE"`/`"READWRITE"` — or the decimal number a third-party
+  client stored — plus `key` and `range_end`). Refusals of etcd — a
+  duplicate user, a missing role, the `root` protections — are
+  `EtcdRequestError`; management without the `root` role is
+  `EtcdAuthFailed` `PERMISSION_DENIED`.
+- A `__notes__` hint on the credential-less client's
+  `EtcdAuthFailed` "user name is empty": pass `user` and `password` to
+  `connect`.
 - Leases on both clients: `client.lease.grant(ttl, *, lease_id=0)`
   returns the identifier etcd chose (its `ttl` is never below the server
   minimum), `revoke(id)` deletes every attached key, `time_to_live(id,

@@ -296,6 +296,106 @@ impl From<&etcd_client::Event> for Event {
     }
 }
 
+/// The response of an Auth management operation that carries nothing but
+/// the header: enabling and disabling authentication, user and role
+/// creation and deletion, password changes, role grants and revocations,
+/// permission grants and revocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthResponse {
+    pub header: ResponseHeader,
+}
+
+macro_rules! auth_header_response {
+    ($crate_type:ty, $model_type:ident) => {
+        impl From<$crate_type> for $model_type {
+            fn from(resp: $crate_type) -> Self {
+                Self {
+                    header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+                }
+            }
+        }
+    };
+}
+
+auth_header_response!(etcd_client::AuthEnableResponse, AuthResponse);
+auth_header_response!(etcd_client::AuthDisableResponse, AuthResponse);
+auth_header_response!(etcd_client::UserAddResponse, AuthResponse);
+auth_header_response!(etcd_client::UserDeleteResponse, AuthResponse);
+auth_header_response!(etcd_client::UserChangePasswordResponse, AuthResponse);
+auth_header_response!(etcd_client::UserGrantRoleResponse, AuthResponse);
+auth_header_response!(etcd_client::UserRevokeRoleResponse, AuthResponse);
+auth_header_response!(etcd_client::RoleAddResponse, AuthResponse);
+auth_header_response!(etcd_client::RoleDeleteResponse, AuthResponse);
+auth_header_response!(etcd_client::RoleGrantPermissionResponse, AuthResponse);
+auth_header_response!(etcd_client::RoleRevokePermissionResponse, AuthResponse);
+
+/// The roles of a user, as `user_get` returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserGetResponse {
+    pub roles: Vec<String>,
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::UserGetResponse> for UserGetResponse {
+    fn from(resp: etcd_client::UserGetResponse) -> Self {
+        Self {
+            roles: resp.roles().to_vec(),
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
+/// One stored permission of a role: exactly what etcd keeps — the type,
+/// the key and the range end (`""` for a single key, the computed prefix
+/// end for a prefix, `"\\0"` for "from the key").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permission {
+    /// The upper-case proto name (`"READ"`, `"WRITE"`, `"READWRITE"`), or
+    /// the decimal number for a type etcd stored but the protocol does
+    /// not define — a third-party client may write one.
+    pub perm_type: String,
+    pub key: Vec<u8>,
+    pub range_end: Vec<u8>,
+}
+
+impl From<&etcd_client::Permission> for Permission {
+    fn from(perm: &etcd_client::Permission) -> Self {
+        Self {
+            perm_type: perm_type_name(perm.get_type()),
+            key: perm.key().to_vec(),
+            range_end: perm.range_end().to_vec(),
+        }
+    }
+}
+
+/// The name of a `PermissionType` value by its proto number: 0, 1 and 2
+/// are the defined READ, WRITE and READWRITE; anything else a third-party
+/// client wrote comes back as its decimal string.
+pub(crate) fn perm_type_name(perm_type: i32) -> String {
+    match perm_type {
+        0 => "READ".to_string(),
+        1 => "WRITE".to_string(),
+        2 => "READWRITE".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The permissions of a role, as `role_get` returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleGetResponse {
+    pub permissions: Vec<Permission>,
+    pub header: ResponseHeader,
+}
+
+impl From<etcd_client::RoleGetResponse> for RoleGetResponse {
+    fn from(resp: etcd_client::RoleGetResponse) -> Self {
+        Self {
+            permissions: resp.permissions().iter().map(Permission::from).collect(),
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -624,5 +724,53 @@ mod tests {
         assert_eq!(event.event_type, EventType::Put);
         assert!(event.kv.is_none());
         assert!(event.prev_kv.is_none());
+    }
+    #[test]
+    fn permission_types_map_to_names_and_decimal_strings() {
+        use crate::model::{Permission, perm_type_name};
+        use etcd_client::PermissionType;
+        let make = |perm_type: PermissionType, range_end: &[u8]| {
+            etcd_client::Permission::new(perm_type, b"k".to_vec())
+                .with_range_end(range_end.to_vec())
+        };
+        assert_eq!(
+            Permission::from(&make(PermissionType::Read, b"")).perm_type,
+            "READ"
+        );
+        assert_eq!(
+            Permission::from(&make(PermissionType::Write, b"")).perm_type,
+            "WRITE"
+        );
+        assert_eq!(
+            Permission::from(&make(PermissionType::Readwrite, b"w0")).perm_type,
+            "READWRITE"
+        );
+        let perm = Permission::from(&make(PermissionType::Readwrite, b"w0"));
+        assert_eq!(perm.key, b"k");
+        assert_eq!(perm.range_end, b"w0");
+        // A third-party client may store a type the protocol does not know;
+        // the stored i32 comes back as its decimal string.
+        assert_eq!(perm_type_name(0), "READ");
+        assert_eq!(perm_type_name(1), "WRITE");
+        assert_eq!(perm_type_name(2), "READWRITE");
+        assert_eq!(perm_type_name(7), "7");
+        assert_eq!(perm_type_name(-1), "-1");
+    }
+
+    #[test]
+    fn header_only_auth_responses_carry_the_header() {
+        use crate::model::AuthResponse;
+        use etcd_client::proto::PbResponseHeader;
+        let header = Some(PbResponseHeader {
+            revision: 7,
+            ..Default::default()
+        });
+        let enable =
+            etcd_client::AuthEnableResponse(etcd_client::proto::PbAuthEnableResponse { header });
+        assert_eq!(AuthResponse::from(enable).header.revision, 7);
+        let grant = etcd_client::RoleGrantPermissionResponse(
+            etcd_client::proto::PbAuthRoleGrantPermissionResponse { header: None },
+        );
+        assert_eq!(AuthResponse::from(grant).header, Default::default());
     }
 }

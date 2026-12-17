@@ -15,6 +15,8 @@
 //! instead of reporting an empty buffer.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +24,8 @@ use std::time::Duration;
 use etcd_client;
 use etcd_client::WatchStream as CrateStream;
 
-use crate::error::Error;
+use crate::client::{ClientState, open_keep_alive_exchange};
+use crate::error::{Error, is_stale_token};
 use crate::model::{Event, LeaseKeepAliveResponse};
 
 /// How many events may sit in the watch buffer: the reader stops reading
@@ -38,6 +41,13 @@ pub const KEEP_ALIVE_BUFFER_LIMIT: usize = 4096;
 /// How long closing may take before the waiter gives up. Aborting the
 /// reader finishes promptly; the bound only guards against a stuck join.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long to wait for the final status of a keep-alive stream whose send
+/// side already failed. By the time a send fails, etcd has already sent
+/// the status of the rejected stream — the wait only covers its delivery;
+/// a hard network cut delivers nothing, and the break keeps its
+/// `Unavailable` class.
+const FINAL_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The reason text for a cancellation etcd sent without one.
 const EMPTY_CANCEL_REASON: &str = "etcd cancelled the watcher without a reason";
@@ -625,12 +635,16 @@ impl RenewalExchange for CrateExchange {
 /// means the lease is gone; a closed stream, a failed send or a transport
 /// error is a break — a failed send always means the gRPC call itself has
 /// ended, because the deliberate stops abort this task before any send.
+/// When etcd refuses a renewal because the token is stale and a reopener
+/// is on board, the loop re-authenticates and reopens the exchange
+/// instead of ending the stream; the schedule does not reset.
 async fn keep_alive_loop<E: RenewalExchange>(
     mut exchange: E,
     interval: Duration,
     limit: usize,
     core: Arc<StreamCore<KeepAliveItem>>,
     wake_tx: tokio::sync::mpsc::Sender<()>,
+    reopener: Option<Arc<dyn Reopener<E>>>,
 ) {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -640,11 +654,31 @@ async fn keep_alive_loop<E: RenewalExchange>(
     loop {
         tick.tick().await;
         if let Err(err) = exchange.renew().await {
-            let outcome = Error::Unavailable(format!("the keep-alive renewal failed: {err}"));
-            core.record_outcome(Some(outcome.clone()));
-            core.push(KeepAliveItem::Failed(outcome));
-            let _ = wake_tx.try_send(());
-            return;
+            // The gRPC call itself has ended. A rejected keep-alive stream
+            // still carries its final status on the read side — read it
+            // briefly before classifying the break; a hard network cut
+            // delivers nothing in time.
+            let outcome =
+                match tokio::time::timeout(FINAL_STATUS_TIMEOUT, exchange.next_response()).await {
+                    Ok(Err(status_err)) => {
+                        let mapped = Error::from(status_err);
+                        // The final status of a hard cut is the transport's
+                        // own h2 error: same class as the read-side break.
+                        if mapped.is_disconnect() {
+                            Error::Unavailable(format!("the keep-alive stream broke: {mapped}"))
+                        } else {
+                            mapped
+                        }
+                    }
+                    _ => Error::Unavailable(format!("the keep-alive renewal failed: {err}")),
+                };
+            match recover_or_outcome(&reopener, outcome).await {
+                Ok(fresh) => {
+                    exchange = fresh;
+                    continue;
+                }
+                Err(terminal) => return end(&core, &wake_tx, terminal),
+            }
         }
         match exchange.next_response().await {
             Ok(Some(response)) if response.ttl() > 0 => {
@@ -658,20 +692,14 @@ async fn keep_alive_loop<E: RenewalExchange>(
                 let err = Error::LeaseExpired {
                     message: format!("etcd reports the lease {} as gone", response.id()),
                 };
-                core.record_outcome(Some(err.clone()));
-                core.push(KeepAliveItem::Failed(err));
-                let _ = wake_tx.try_send(());
-                return;
+                return end(&core, &wake_tx, err);
             }
             // The server closed the stream: a break — a fresh keep-alive is
             // the caller's decision, the lease expires meanwhile.
             Ok(None) => {
                 let err =
                     Error::Unavailable("the keep-alive stream was closed by etcd".to_string());
-                core.record_outcome(Some(err.clone()));
-                core.push(KeepAliveItem::Failed(err));
-                let _ = wake_tx.try_send(());
-                return;
+                return end(&core, &wake_tx, err);
             }
             Err(err) => {
                 let mapped = Error::from(err);
@@ -680,12 +708,76 @@ async fn keep_alive_loop<E: RenewalExchange>(
                 } else {
                     mapped
                 };
-                core.record_outcome(Some(outcome.clone()));
-                core.push(KeepAliveItem::Failed(outcome));
-                let _ = wake_tx.try_send(());
-                return;
+                match recover_or_outcome(&reopener, outcome).await {
+                    Ok(fresh) => {
+                        exchange = fresh;
+                        continue;
+                    }
+                    Err(terminal) => return end(&core, &wake_tx, terminal),
+                }
             }
         }
+    }
+}
+
+/// Record the terminal outcome and wake the consumer once.
+fn end(
+    core: &Arc<StreamCore<KeepAliveItem>>,
+    wake_tx: &tokio::sync::mpsc::Sender<()>,
+    outcome: Error,
+) {
+    core.record_outcome(Some(outcome.clone()));
+    core.push(KeepAliveItem::Failed(outcome));
+    let _ = wake_tx.try_send(());
+}
+
+/// With a reopener on board and a stale-token failure, re-authenticate and
+/// reopen the exchange; anything else — and any recovery failure — is the
+/// terminal error.
+async fn recover_or_outcome<E: RenewalExchange>(
+    reopener: &Option<Arc<dyn Reopener<E>>>,
+    outcome: Error,
+) -> Result<E, Error> {
+    if is_stale_token(&outcome)
+        && let Some(opener) = reopener
+    {
+        return opener.recover(outcome).await;
+    }
+    Err(outcome)
+}
+
+/// Reopens a keep-alive exchange when etcd stops accepting the token:
+/// re-authenticate with the stored credentials and open a fresh exchange.
+/// The failure of either step — and a closed client, which has nothing to
+/// authenticate with — ends the stream with that error.
+pub(crate) trait Reopener<E: RenewalExchange>: Send + Sync + 'static {
+    fn recover(
+        &self,
+        original: Error,
+    ) -> Pin<Box<dyn Future<Output = Result<E, Error>> + Send + '_>>;
+}
+
+/// The production reopener over the shared client state.
+pub(crate) struct LeaseOpener {
+    pub(crate) state: Arc<ClientState>,
+    pub(crate) id: i64,
+}
+
+impl Reopener<CrateExchange> for LeaseOpener {
+    fn recover(
+        &self,
+        original: Error,
+    ) -> Pin<Box<dyn Future<Output = Result<CrateExchange, Error>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.state.recoverable() {
+                // A closed client: nothing to re-authenticate with, the
+                // stream ends with the stale-token failure itself.
+                return Err(original);
+            }
+            self.state.refresh_token().await?;
+            let (exchange, _answer) = open_keep_alive_exchange(&self.state, self.id).await?;
+            Ok(exchange)
+        })
     }
 }
 
@@ -712,10 +804,24 @@ impl KeepAliveStream {
         self.id
     }
 
-    /// Spawn the renewal loop over any exchange.
+    /// Spawn the renewal loop over any exchange, without a reopener: the
+    /// production opening always carries one, so this stays test-only.
+    #[cfg(test)]
     pub(crate) fn spawn<E: RenewalExchange>(
         &mut self,
         exchange: E,
+        interval: Duration,
+        limit: usize,
+    ) {
+        self.spawn_reopenable(exchange, None, interval, limit);
+    }
+
+    /// Spawn the renewal loop with a reopener: when etcd stops accepting
+    /// the token, the loop re-authenticates and reopens the exchange.
+    pub(crate) fn spawn_reopenable<E: RenewalExchange>(
+        &mut self,
+        exchange: E,
+        reopener: Option<Arc<dyn Reopener<E>>>,
         interval: Duration,
         limit: usize,
     ) {
@@ -729,6 +835,7 @@ impl KeepAliveStream {
             limit,
             Arc::clone(&self.core),
             wake_tx.clone(),
+            reopener,
         );
         self.core.spawn_reader(read, wake_tx);
     }
@@ -783,16 +890,22 @@ impl<S> std::fmt::Debug for Confirmed<S> {
 }
 
 /// Await the watcher confirmation: the first response with `created` fixes
-/// the revision base and hands the stream over. A cancellation, a closed
-/// stream or an error before the confirmation is the error of the `watch`
-/// call itself — a disconnect shapes into [`Error::Unavailable`], the class
-/// of a request to a dead etcd.
+/// the revision base and hands the stream over. A refusal — including the
+/// in-band "created and cancelled" answer etcd sends for a denied watcher —
+/// a closed stream or an error before the confirmation is the error of the
+/// `watch` call itself: a cancellation maps through the reason it carries
+/// (access failures become [`Error::AuthFailed`]), a disconnect shapes into
+/// [`Error::Unavailable`], the class of a request to a dead etcd.
 pub(crate) async fn confirm<S: MessageSource>(
     mut stream: S,
     start_revision: Option<i64>,
 ) -> Result<Confirmed<S>, Error> {
     loop {
         match stream.message().await {
+            // Cancellation is checked first: a refusal arrives as one
+            // response with both flags set, and `created` would otherwise
+            // win and hand back a stream that never delivers anything.
+            Ok(Some(response)) if response.canceled() => return Err(creation_error(&response)),
             Ok(Some(response)) if response.created() => {
                 // The base decides the resume point before any event:
                 // watching from a revision, nothing is received through it
@@ -812,7 +925,6 @@ pub(crate) async fn confirm<S: MessageSource>(
                     events,
                 });
             }
-            Ok(Some(response)) if response.canceled() => return Err(cancel_error(&response)),
             // Responses before the confirmation carry nothing for us.
             Ok(Some(_)) => continue,
             Ok(None) => {
@@ -848,6 +960,57 @@ pub(crate) fn cancel_error(response: &etcd_client::WatchResponse) -> Error {
     } else {
         Error::WatchCancelled { reason }
     }
+}
+
+/// The error of a refused watcher creation: etcd reports it not as a status
+/// but as one "created and cancelled" response whose reason carries the
+/// gRPC code (`rpc error: code = Unauthenticated desc = ...`). Compaction
+/// keeps its own class; a parsed code classifies through the common table
+/// — an access refusal is an [`Error::AuthFailed`]; a reason without the
+/// status shape stays a plain cancellation.
+pub(crate) fn creation_error(response: &etcd_client::WatchResponse) -> Error {
+    if response.compact_revision() > 0 {
+        return cancel_error(response);
+    }
+    let reason = response.cancel_reason();
+    if let Some((code, message)) = parse_status_reason(reason) {
+        Error::from_status(tonic::Status::new(code, message))
+    } else {
+        let reason = if reason.is_empty() {
+            EMPTY_CANCEL_REASON.to_string()
+        } else {
+            reason.to_string()
+        };
+        Error::WatchCancelled { reason }
+    }
+}
+
+/// Split a cancellation reason of the form `rpc error: code = <NAME> desc =
+/// <message>` into its gRPC code and message; `None` for any other text.
+fn parse_status_reason(reason: &str) -> Option<(tonic::Code, String)> {
+    let rest = reason.strip_prefix("rpc error: code = ")?;
+    let (name, message) = rest.split_once(" desc = ")?;
+    let code = match name {
+        "OK" => tonic::Code::Ok,
+        "Canceled" => tonic::Code::Cancelled,
+        "Unknown" => tonic::Code::Unknown,
+        "InvalidArgument" => tonic::Code::InvalidArgument,
+        "DeadlineExceeded" => tonic::Code::DeadlineExceeded,
+        "NotFound" => tonic::Code::NotFound,
+        "AlreadyExists" => tonic::Code::AlreadyExists,
+        "PermissionDenied" => tonic::Code::PermissionDenied,
+        "ResourceExhausted" => tonic::Code::ResourceExhausted,
+        "FailedPrecondition" => tonic::Code::FailedPrecondition,
+        "Aborted" => tonic::Code::Aborted,
+        "OutOfRange" => tonic::Code::OutOfRange,
+        "Unimplemented" => tonic::Code::Unimplemented,
+        "Internal" => tonic::Code::Internal,
+        "Unavailable" => tonic::Code::Unavailable,
+        "DataLoss" => tonic::Code::DataLoss,
+        "Unauthenticated" => tonic::Code::Unauthenticated,
+        _ => return None,
+    };
+    Some((code, message.to_string()))
 }
 
 #[cfg(test)]
@@ -1425,6 +1588,106 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_created_and_cancelled_answer_is_a_refusal() {
+            // Regression: etcd refuses the watcher with ONE response carrying
+            // both flags — `created` checked first used to win and hand back
+            // a stream that never delivers anything.
+            let err = confirm(
+                ScriptSource {
+                    items: VecDeque::from([Ok(Some(WatchResponse(PbWatchResponse {
+                        created: true,
+                        canceled: true,
+                        watch_id: -1,
+                        cancel_reason:
+                            "rpc error: code = Unauthenticated desc = etcdserver: invalid auth token"
+                                .to_string(),
+                        ..Default::default()
+                    })))]),
+                },
+                None,
+            )
+            .await
+            .expect_err("a refused watch must fail");
+            // A stale token is renewable: the caller re-authenticates.
+            assert!(crate::error::is_stale_token(&err));
+            match err {
+                Error::AuthFailed { code, message } => {
+                    assert_eq!(code.name(), "UNAUTHENTICATED");
+                    assert_eq!(message, "etcdserver: invalid auth token");
+                }
+                other => panic!("expected an auth failure, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_permission_refusal_carries_the_server_code_and_text() {
+            let err = confirm(
+                ScriptSource {
+                    items: VecDeque::from([Ok(Some(WatchResponse(PbWatchResponse {
+                        created: true,
+                        canceled: true,
+                        watch_id: -1,
+                        cancel_reason:
+                            "rpc error: code = PermissionDenied desc = etcdserver: permission denied"
+                                .to_string(),
+                        ..Default::default()
+                    })))]),
+                },
+                None,
+            )
+            .await
+            .expect_err("a denied watch must fail");
+            assert!(!crate::error::is_stale_token(&err));
+            match err {
+                Error::AuthFailed { code, message } => {
+                    assert_eq!(code.name(), "PERMISSION_DENIED");
+                    assert_eq!(message, "etcdserver: permission denied");
+                }
+                other => panic!("expected an auth failure, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_refusal_without_a_status_shape_stays_a_cancellation() {
+            let err = confirm(
+                ScriptSource {
+                    items: VecDeque::from([Ok(Some(WatchResponse(PbWatchResponse {
+                        canceled: true,
+                        cancel_reason: "something odd happened".to_string(),
+                        ..Default::default()
+                    })))]),
+                },
+                None,
+            )
+            .await
+            .expect_err("a cancelled watch must fail");
+            match err {
+                Error::WatchCancelled { reason } => {
+                    assert_eq!(reason, "something odd happened")
+                }
+                other => panic!("expected a cancellation, got {other:?}"),
+            }
+            // An empty reason gets the explanatory placeholder.
+            let err = confirm(
+                ScriptSource {
+                    items: VecDeque::from([Ok(Some(WatchResponse(PbWatchResponse {
+                        canceled: true,
+                        ..Default::default()
+                    })))]),
+                },
+                None,
+            )
+            .await
+            .expect_err("a cancelled watch must fail");
+            match err {
+                Error::WatchCancelled { reason } => {
+                    assert_eq!(reason, "etcd cancelled the watcher without a reason")
+                }
+                other => panic!("expected a cancellation, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
         async fn a_disconnect_before_confirmation_is_unavailable() {
             // The h2 read error arrives as UNKNOWN, but the watcher is not
             // confirmed yet: the call is a plain network failure.
@@ -1474,7 +1737,7 @@ mod tests {
     }
 
     mod keep_alive_tests {
-        use super::super::{KeepAliveNext, KeepAliveStream, RenewalExchange};
+        use super::super::{KeepAliveNext, KeepAliveStream, RenewalExchange, Reopener};
         use crate::error::Error;
         use crate::model::LeaseKeepAliveResponse;
         use etcd_client::proto::PbLeaseKeepAliveResponse;
@@ -1544,6 +1807,10 @@ mod tests {
                 self.fail_renew = true;
                 self
             }
+            fn with_script(mut self, answers: Vec<Answer>) -> Self {
+                self.script = answers.into();
+                self
+            }
 
             fn panicking(mut self) -> Self {
                 self.panic_on_next = true;
@@ -1589,6 +1856,316 @@ mod tests {
                     flag.store(true, Ordering::SeqCst);
                 }
             }
+        }
+
+        /// A fake exchange whose send side fails (a broken gRPC call).
+        fn renew_fails() -> FakeExchange {
+            FakeExchange::hanging().renew_fails()
+        }
+
+        fn stale_read() -> Answer {
+            Answer::Err(etcd_client::Error::GRpcStatus(tonic::Status::new(
+                tonic::Code::Unauthenticated,
+                "etcdserver: invalid auth token",
+            )))
+        }
+
+        fn denied_read() -> Answer {
+            Answer::Err(etcd_client::Error::GRpcStatus(tonic::Status::new(
+                tonic::Code::PermissionDenied,
+                "etcdserver: permission denied",
+            )))
+        }
+
+        fn cut_read() -> Answer {
+            Answer::Err(etcd_client::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "gone",
+            )))
+        }
+
+        /// A reopener over a script: one entry per `recover` call, the
+        /// original error when the script runs out (a closed client).
+        struct FakeReopener {
+            script: std::sync::Mutex<VecDeque<Result<FakeExchange, Error>>>,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl FakeReopener {
+            fn scripted(
+                entries: Vec<Result<FakeExchange, Error>>,
+            ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                (
+                    Self {
+                        script: std::sync::Mutex::new(entries.into()),
+                        calls: std::sync::Arc::clone(&calls),
+                    },
+                    calls,
+                )
+            }
+
+            fn reopening_with(
+                answers: Vec<Answer>,
+            ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+                Self::scripted(vec![Ok(FakeExchange::script(answers))])
+            }
+
+            fn counting() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+                Self::scripted(Vec::new())
+            }
+        }
+
+        impl Reopener<FakeExchange> for FakeReopener {
+            fn recover(
+                &self,
+                original: Error,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<FakeExchange, Error>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match self.script.lock().unwrap().pop_front() {
+                        Some(Ok(exchange)) => Ok(exchange),
+                        Some(Err(err)) => Err(err),
+                        None => Err(original),
+                    }
+                })
+            }
+        }
+
+        fn spawn_reopenable(
+            exchange: FakeExchange,
+            reopener: std::sync::Arc<dyn Reopener<FakeExchange>>,
+        ) -> KeepAliveStream {
+            // A short schedule: the reopen scenarios need several ticks
+            // inside the shared 2-second drain timeout.
+            let mut stream = KeepAliveStream::new(42);
+            stream.spawn_reopenable(exchange, Some(reopener), Duration::from_millis(100), LIMIT);
+            stream
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stale_token_reopens_and_renewals_go_on() {
+            // The first read fails with an expired token; the reopener
+            // hands a fresh exchange whose renewals keep coming.
+            let (reopener, calls) = FakeReopener::reopening_with(vec![
+                Answer::Ok(renewal(42, 60)),
+                Answer::Ok(renewal(42, 60)),
+            ]);
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![stale_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let seen = tokio::time::timeout(TIMEOUT, async {
+                let mut seen = Vec::new();
+                loop {
+                    match stream.try_next() {
+                        KeepAliveNext::Renewal(response) => {
+                            seen.push(response.ttl);
+                            if seen.len() == 2 {
+                                break seen;
+                            }
+                        }
+                        KeepAliveNext::Pending => stream.wait_wake().await,
+                        KeepAliveNext::Ended(err) => {
+                            panic!("the stream must keep going after a reopen, got {err:?}")
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stream did not renew in time");
+            assert_eq!(seen, vec![60, 60], "the fresh renewals must arrive");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            stream.close().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stale_token_twice_ends_with_the_auth_failure() {
+            // The reopened exchange fails stale again; the reopener script
+            // is out, so the original (second) failure ends the stream —
+            // what a closed client sees, too.
+            let (reopener, calls) =
+                FakeReopener::scripted(vec![Ok(FakeExchange::script(vec![stale_read()]))]);
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![stale_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::AuthFailed { code, .. })) => {
+                    assert_eq!(code.name(), "UNAUTHENTICATED");
+                }
+                other => panic!("expected the stale auth failure, got {other:?}"),
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_reauthentication_ends_with_its_error() {
+            // The stored password no longer works: Authenticate fails, and
+            // that failure is the terminal one.
+            let (reopener, calls) = FakeReopener::scripted(vec![Err(Error::AuthFailed {
+                code: crate::error::Code::InvalidArgument,
+                message: "etcdserver: authentication failed, invalid user ID or password".into(),
+            })]);
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![stale_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::AuthFailed { code, message })) => {
+                    assert_eq!(code.name(), "INVALID_ARGUMENT");
+                    assert!(message.contains("authentication failed"));
+                }
+                other => panic!("expected the reauthentication failure, got {other:?}"),
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_lease_gone_during_reopen_ends_with_lease_expired() {
+            let (reopener, _) = FakeReopener::scripted(vec![Err(Error::LeaseExpired {
+                message: "etcd reports the lease 42 as gone".into(),
+            })]);
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![stale_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::LeaseExpired { .. }))),
+                "got {next:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_permission_denial_ends_without_reopening() {
+            let (reopener, calls) = FakeReopener::counting();
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![denied_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            match next {
+                KeepAliveNext::Ended(Some(Error::AuthFailed { code, .. })) => {
+                    assert_eq!(code.name(), "PERMISSION_DENIED");
+                }
+                other => panic!("expected the denial, got {other:?}"),
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_cut_ends_with_unavailable_without_reopening() {
+            let (reopener, calls) = FakeReopener::counting();
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![cut_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_send_with_a_stale_status_reopens() {
+            // The send fails; the final status of the rejected stream is
+            // still pending on the read side and is stale — recover.
+            let (reopener, calls) = FakeReopener::reopening_with(vec![Answer::Ok(renewal(42, 60))]);
+            let stream = spawn_reopenable(
+                renew_fails().with_script(vec![stale_read()]),
+                std::sync::Arc::new(reopener),
+            );
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    match stream.try_next() {
+                        KeepAliveNext::Renewal(_) => return,
+                        KeepAliveNext::Pending => stream.wait_wake().await,
+                        KeepAliveNext::Ended(err) => {
+                            panic!("the stream must recover, got {err:?}")
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stream did not renew in time");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            stream.close().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_send_with_a_transport_status_ends_with_unavailable() {
+            // The final status of a hard cut is the transport's own h2
+            // error: still a break, never leaked as a bare server failure.
+            let (reopener, calls) = FakeReopener::counting();
+            let stream = spawn_reopenable(
+                renew_fails().with_script(vec![Answer::Err(etcd_client::Error::GRpcStatus(
+                    tonic::Status::new(
+                        tonic::Code::Unknown,
+                        "h2 protocol error: error reading a body from connection",
+                    ),
+                ))]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_send_without_a_final_status_ends_with_unavailable() {
+            let (reopener, calls) = FakeReopener::counting();
+            let stream = spawn_reopenable(
+                renew_fails().with_script(vec![Answer::None]),
+                std::sync::Arc::new(reopener),
+            );
+            let next = drain_to_terminal(&stream).await;
+            assert!(
+                matches!(next, KeepAliveNext::Ended(Some(Error::Unavailable(_)))),
+                "got {next:?}"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn closing_during_a_reopen_stops_the_tasks() {
+            // The reopener is slow; close() must abort the loop and make
+            // the reads report a clean end.
+            struct SlowReopener;
+            impl Reopener<FakeExchange> for SlowReopener {
+                fn recover(
+                    &self,
+                    _original: Error,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<FakeExchange, Error>> + Send + '_>,
+                > {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        unreachable!("the slow reopener must be aborted")
+                    })
+                }
+            }
+            let stream = spawn_reopenable(
+                FakeExchange::script(vec![stale_read()]),
+                std::sync::Arc::new(SlowReopener),
+            );
+            // Let the loop reach the stale read and enter the reopener.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            stream.close().await;
+            assert!(matches!(
+                stream.try_next(),
+                KeepAliveNext::Ended(None) | KeepAliveNext::Ended(Some(Error::ClientClosed))
+            ));
+            assert!(matches!(stream.try_next(), KeepAliveNext::Ended(_)));
         }
 
         fn spawn(exchange: FakeExchange) -> KeepAliveStream {

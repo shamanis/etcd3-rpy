@@ -175,7 +175,9 @@ impl Error {
         match code {
             Code::Unavailable => Error::Unavailable(message),
             Code::Unauthenticated | Code::PermissionDenied => Error::AuthFailed { code, message },
-            Code::InvalidArgument | Code::FailedPrecondition if is_auth_message(&message) => {
+            Code::InvalidArgument | Code::FailedPrecondition | Code::Unknown
+                if is_auth_message(&message) =>
+            {
                 Error::AuthFailed { code, message }
             }
             Code::NotFound if is_lease_message(&message) => Error::LeaseExpired { message },
@@ -235,26 +237,43 @@ const TRANSPORT_MESSAGE_PREFIXES: [&str; 4] = [
 
 /// etcd encodes some access-control failures with codes that do not say
 /// "auth" (`etcdserver: user name is empty` arrives as `INVALID_ARGUMENT`),
-/// so for those codes the message decides as well. Full messages, matched
-/// by prefix: other `etcdserver: ...` messages are ordinary request
-/// rejections.
-const AUTH_MESSAGE_PREFIXES: [&str; 10] = [
+/// so for those codes the message decides as well. Verified message texts
+/// of etcd 3.5.36, matched by prefix; management refusals ("user name
+/// already exists", "role name not found", "invalid auth management",
+/// "root user does not exist") are deliberately absent: a refused request
+/// is a `RequestRejected`, not an identity failure.
+const AUTH_MESSAGE_PREFIXES: [&str; 5] = [
     "etcdserver: user name is empty",
-    "etcdserver: user not found",
-    "etcdserver: user already exists",
-    "etcdserver: role not found",
-    "etcdserver: role already exists",
     "etcdserver: authentication failed",
-    "etcdserver: permission denied",
-    "etcdserver: invalid auth token",
-    "etcdserver: invalid auth management",
-    "etcdserver: root user does not exist",
+    "etcdserver: revision of auth store is old",
+    "etcdserver: authentication is not enabled",
+    "auth: authentication failed",
 ];
 
 fn is_auth_message(message: &str) -> bool {
     AUTH_MESSAGE_PREFIXES
         .iter()
         .any(|prefix| message.starts_with(prefix))
+}
+
+/// The token etcd issued to this client is not accepted any more: expired
+/// after an idle period, lost in a server restart or an auth toggle
+/// (`UNAUTHENTICATED` "invalid auth token"), or stale after an access-store
+/// change in the JWT mode (`INVALID_ARGUMENT` "revision of auth store is
+/// old"). With credentials on file the caller may re-authenticate and
+/// retry once.
+pub(crate) fn is_stale_token(error: &Error) -> bool {
+    match error {
+        Error::AuthFailed {
+            code: Code::Unauthenticated,
+            ..
+        } => true,
+        Error::AuthFailed {
+            code: Code::InvalidArgument,
+            message,
+        } => message.starts_with("etcdserver: revision of auth store is old"),
+        _ => false,
+    }
 }
 
 /// etcd names a missing lease with this full message (`ErrGRPCLeaseNotFound`
@@ -410,8 +429,150 @@ mod tests {
             "etcdserver: key not found",
         ));
         assert!(matches!(err, Error::RequestRejected { .. }));
-        assert!(is_auth_message("etcdserver: permission denied"));
+        assert!(is_auth_message("etcdserver: revision of auth store is old"));
         assert!(!is_auth_message("etcdserver: too many requests"));
+    }
+
+    #[test]
+    fn etcd_3_5_auth_texts_classify_per_the_decision_table() {
+        // (text, gRPC code, class) — every access-control message etcd
+        // 3.5.36 sends, verified against the server.
+        let table: [(&str, tonic::Code, &str); 19] = [
+            (
+                "etcdserver: user name is empty",
+                tonic::Code::InvalidArgument,
+                "auth",
+            ),
+            (
+                "etcdserver: authentication failed, invalid user ID or password",
+                tonic::Code::InvalidArgument,
+                "auth",
+            ),
+            (
+                "etcdserver: revision of auth store is old",
+                tonic::Code::InvalidArgument,
+                "auth",
+            ),
+            (
+                "etcdserver: authentication is not enabled",
+                tonic::Code::FailedPrecondition,
+                "auth",
+            ),
+            (
+                "auth: authentication failed, password was given for no password user",
+                tonic::Code::Unknown,
+                "auth",
+            ),
+            (
+                "etcdserver: invalid auth token",
+                tonic::Code::Unauthenticated,
+                "auth",
+            ),
+            (
+                "etcdserver: permission denied",
+                tonic::Code::PermissionDenied,
+                "auth",
+            ),
+            (
+                "etcdserver: invalid auth management",
+                tonic::Code::InvalidArgument,
+                "request",
+            ),
+            (
+                "etcdserver: root user does not exist",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: user name already exists",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: user name not found",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: role name already exists",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: role name not found",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: role is not granted to the user",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: permission is not granted to the role",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: role name is empty",
+                tonic::Code::InvalidArgument,
+                "request",
+            ),
+            (
+                "etcdserver: permission not given",
+                tonic::Code::InvalidArgument,
+                "request",
+            ),
+            (
+                "etcdserver: root user does not have root role",
+                tonic::Code::FailedPrecondition,
+                "request",
+            ),
+            (
+                "etcdserver: key not found",
+                tonic::Code::InvalidArgument,
+                "request",
+            ),
+        ];
+        for (text, code, expected) in table {
+            let err = Error::from_status(tonic::Status::new(code, text));
+            assert_eq!(err.kind(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn stale_token_is_the_two_renewable_failures() {
+        // Expired after an idle period, lost in a restart or an auth toggle.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::Unauthenticated,
+            "etcdserver: invalid auth token",
+        ));
+        assert!(super::is_stale_token(&err));
+        // Stale after an access-store change in the JWT mode.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::InvalidArgument,
+            "etcdserver: revision of auth store is old",
+        ));
+        assert!(super::is_stale_token(&err));
+        // Wrong credentials are terminal, not renewable.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::InvalidArgument,
+            "etcdserver: authentication failed, invalid user ID or password",
+        ));
+        assert!(!super::is_stale_token(&err));
+        // A request without a token is a configuration error.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::InvalidArgument,
+            "etcdserver: user name is empty",
+        ));
+        assert!(!super::is_stale_token(&err));
+        // Permission and network failures are terminal.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::PermissionDenied,
+            "etcdserver: permission denied",
+        ));
+        assert!(!super::is_stale_token(&err));
+        assert!(!super::is_stale_token(&Error::Unavailable("down".into())));
     }
 
     #[test]

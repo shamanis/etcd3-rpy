@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+mod auth;
 mod bridge;
 mod client;
 mod convert;
@@ -38,6 +39,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "RustPanic",
         py.get_type::<pyo3_async_runtimes::err::RustPanic>(),
     )?;
+    auth::register(m)?;
     client::register(m)?;
     kv::register(m)?;
     lease::register(m)?;

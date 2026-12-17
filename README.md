@@ -476,6 +476,73 @@ The synchronous client has the same `lease` sub-API: the same methods,
 a blocking renewal stream whose `next()` waits with the GIL released,
 and the same errors.
 
+### Authenticating
+
+Pass `user` and `password` to `connect`; there is no separate
+authentication call. With credentials, `connect` performs the single
+`Authenticate` RPC itself, so a wrong password is `EtcdAuthFailed` right
+there — and without credentials the connection stays lazy, as below.
+The token is the library's business: it is attached to every request,
+and when etcd stops accepting it — it expired during an idle period, the
+server restarted, or (in the JWT token mode) the access store changed —
+the library re-authenticates with the stored credentials and retries
+once. You see `EtcdAuthFailed` only when the credentials themselves no
+longer work, for example after your user's password changed.
+
+```python
+import asyncio
+
+from etcd3_rpy import AsyncClient, EtcdAuthFailed, EtcdRequestError
+
+
+async def main() -> None:
+    # One-time setup from an administrator client: authentication off
+    # needs no credentials.
+    async with await AsyncClient.connect(["http://127.0.0.1:2379"]) as admin:
+        await admin.auth.user_add("root", "rootpw")
+        await admin.auth.user_grant_role("root", "root")
+        await admin.auth.user_add("app", "appw")
+        await admin.auth.role_add("writer")
+        await admin.auth.role_grant_permission("writer", b"app/", "READWRITE", prefix=True)
+        await admin.auth.user_grant_role("app", "writer")
+        await admin.auth.enable()
+
+    # The application connects with its credentials and works under its
+    # prefix; anything outside it is `EtcdAuthFailed` PERMISSION_DENIED.
+    try:
+        async with await AsyncClient.connect(
+            ["http://127.0.0.1:2379"], user="app", password="appw"
+        ) as app:
+            await app.kv.put(b"app/settings", b"v")
+            await app.auth.user_list()  # management needs the root role
+    except EtcdAuthFailed as exc:
+        print("denied:", exc.code)
+    except EtcdRequestError as exc:
+        print("refused:", exc.code)
+
+
+asyncio.run(main())
+```
+
+Reading back a role shows what etcd stores: `perm_type` (`"READ"`,
+`"WRITE"`, `"READWRITE"`, or a decimal number a third-party client
+wrote), the `key` and the `range_end` — empty for a single key, the
+computed prefix end for a prefix, the zero byte for "every key from the
+key". A revocation must repeat the same key and range end the grant
+computed. Repeated `enable()`/`disable()` are not errors, and after
+`disable()` even a credentialed `connect` is refused with
+`FAILED_PRECONDITION` — the Authenticate RPC is off with everything else.
+
+The renewal stream re-authenticates on its own, too: when etcd refuses a
+renewal because the token is stale, the library opens a fresh stream
+silently. It ends with `EtcdAuthFailed` only when the credentials are no
+longer valid or the client is closed. A watch denied by access control
+raises in the `watch` call itself — a stream is never returned silently.
+
+> **Without TLS the credentials travel to etcd in clear text.** TLS and
+> certificate-based users are the next step; run auth over a trusted
+> network until then.
+
 ### Errors
 
 Every error derives from `EtcdError`, so one handler catches anything the
@@ -485,7 +552,7 @@ library can raise. Branch by class, and by `code` for the status errors:
 | --- | --- | --- |
 | `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network |
 | `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
-| `EtcdAuthFailed` | `EtcdStatusError` | credentials rejected, permission denied |
+| `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), auth is off (`FAILED_PRECONDITION`) |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
 | `EtcdLeaseExpired` | `EtcdRequestError` | the lease is gone (expired, revoked or unknown): stop and re-acquire whatever it protected |
 | `EtcdServerError` | `EtcdStatusError` | etcd failed on its own side |
@@ -499,9 +566,11 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 
 ### Two things to know
 
-- **`connect` is lazy.** No traffic happens until the first operation; a
-  dead etcd shows up as `EtcdUnavailable` there, and the same client keeps
-  working once etcd is back.
+- **`connect` is lazy without credentials.** No traffic happens until the
+  first operation; a dead etcd shows up as `EtcdUnavailable` there, and
+  the same client keeps working once etcd is back. With `user` and
+  `password`, `connect` authenticates immediately — rejected credentials
+  fail right there.
 - **Fork is not supported.** A process created by `fork` after a client or
   the runtime was initialized cannot use them: operations raise
   `EtcdRuntimeError` instead of hanging. Create fresh clients in the child.
@@ -521,7 +590,10 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
   keys, `time_to_live` with `keys`, `leases`, one-shot `refresh`, and a
   background `keep_alive` stream that renews without touching Python; a
   lost lease is `EtcdLeaseExpired` on both clients.
-- Auth, cluster and maintenance APIs, and the compatibility shims
+- Auth: credentials at `connect` with automatic token renewal, and the
+  `auth` sub-API — enabling and disabling authentication, users, roles
+  and permissions on both clients. TLS lands next.
+- Cluster and maintenance APIs, and the compatibility shims
   land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
