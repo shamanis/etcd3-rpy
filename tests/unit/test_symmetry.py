@@ -202,6 +202,21 @@ def test_watch_takes_only_the_key_positionally() -> None:
 def test_client_connect_takes_endpoints_and_optional_credentials() -> None:
     for cls in (etcd3_rpy.Client, etcd3_rpy.AsyncClient):
         parameters = inspect.signature(cls.connect).parameters
-        assert list(parameters) == ["endpoints", "user", "password"], (cls, list(parameters))
-        assert parameters["user"].kind is inspect.Parameter.KEYWORD_ONLY
-        assert parameters["password"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert list(parameters) == [
+            "endpoints",
+            "user",
+            "password",
+            "ca_cert",
+            "cert",
+            "key",
+            "server_name",
+        ], (cls, list(parameters))
+        for name in (
+            "user",
+            "password",
+            "ca_cert",
+            "cert",
+            "key",
+            "server_name",
+        ):
+            assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, (cls, name)

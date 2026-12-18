@@ -170,6 +170,18 @@ impl Error {
     /// Classify a gRPC status by its code, and by its message for the codes
     /// etcd uses to report access-control failures.
     pub fn from_status(status: tonic::Status) -> Self {
+        // A transport error inside the status chain means the call never
+        // reached etcd's protocol layer: the connection broke at TLS — a
+        // rejected client certificate arrives this way, its alert is sent
+        // after the TLS 1.3 handshake completed. Map it to the network
+        // class with the deep cause instead of a bare "transport error".
+        let mut source = std::error::Error::source(&status);
+        while let Some(err) = source {
+            if err.downcast_ref::<tonic::transport::Error>().is_some() {
+                return Error::Unavailable(deepest_cause(&status));
+            }
+            source = err.source();
+        }
         let code = Code::from(status.code());
         let message = status.message().to_string();
         match code {
@@ -282,6 +294,38 @@ pub(crate) fn is_stale_token(error: &Error) -> bool {
 const LEASE_MESSAGE_PREFIX: &str = "etcdserver: requested lease not found";
 const LEASE_KEEP_ALIVE_GONE: &str = "lease not found";
 
+/// The text of the deepest cause in an error's source chain. tonic's own
+/// Display is a bare "transport error"; the reason lives deeper.
+fn deepest_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut error = error;
+    while let Some(source) = std::error::Error::source(error) {
+        error = source;
+    }
+    error.to_string()
+}
+
+/// Translate a rejected TLS configuration into the argument error it is:
+/// the crate builds its TLS connector inside `connect`, before any network
+/// round trip, so every failure of this shape is a local setup mistake.
+/// The cause texts are those of tonic 0.14 (rustls beneath it), pinned by
+/// `Cargo.lock` and covered by the unit-test table.
+fn translate_tls_configuration(cause: &str) -> Error {
+    let message = if cause.contains("invalid dns name") {
+        "`server_name` must be a DNS name or an IP address, without a port".to_string()
+    } else if cause.contains("Error parsing TLS certificate.") {
+        "the CA certificate or the client certificate is not valid PEM".to_string()
+    } else if cause.contains("Error parsing TLS private key") {
+        "the client key is not a valid PEM private key (PKCS#8, PKCS#1 or SEC1)".to_string()
+    } else if cause.contains("KeyMismatch") {
+        "the client key does not match the client certificate".to_string()
+    } else if cause.contains("no native certs found") {
+        "the system has no CA certificates: pass `ca_cert`".to_string()
+    } else {
+        format!("TLS configuration was rejected: {cause}")
+    };
+    Error::InvalidArgument(message)
+}
+
 fn is_lease_message(message: &str) -> bool {
     message.starts_with(LEASE_MESSAGE_PREFIX)
 }
@@ -298,11 +342,14 @@ impl From<etcd_client::Error> for Error {
             etcd_client::Error::IoError(err) => {
                 Error::Unavailable(format!("connection to etcd failed: {err}"))
             }
-            // tonic's transport error has no public constructor, so this arm
-            // cannot receive a unit-test value; it is compile-checked, and
-            // the integration suite exercises the Unavailable class end to end.
+            // The crate builds its TLS connector inside `connect`, so this
+            // variant carries a rejected TLS configuration (a bad
+            // `server_name`, an unparsable key, a key that does not match
+            // the certificate, missing system roots) — an argument error,
+            // not a network failure. Real transport breaks report gRPC
+            // statuses, which `from_status` handles.
             etcd_client::Error::TransportError(err) => {
-                Error::Unavailable(format!("transport error: {err}"))
+                translate_tls_configuration(&deepest_cause(&err))
             }
             etcd_client::Error::GRpcStatus(status) => Error::from_status(status),
             etcd_client::Error::WatchError(message) => {
@@ -336,8 +383,9 @@ impl From<etcd_client::Error> for Error {
             }
             etcd_client::Error::Internal(message) => Error::Internal(message),
             // The crate's `OpenSsl` variant exists only under its
-            // `tls-openssl` feature, which this workspace never enables; if
-            // TLS support lands here, its mapping lands with it.
+            // `tls-openssl` feature, which this workspace does not enable
+            // (TLS goes through rustls); if that ever changes, its mapping
+            // lands here.
         }
     }
 }
@@ -643,6 +691,87 @@ mod tests {
     fn library_state_errors_form_the_runtime_class() {
         assert_eq!(Error::ForkedProcess.kind(), "runtime");
         assert_eq!(Error::ClientClosed.kind(), "runtime");
+    }
+
+    /// A genuine `tonic::transport::Error`: building a TLS connector from a
+    /// `server_name` with a port fails inside `Endpoint::tls_config`, the
+    /// same way `etcd-client` fails inside `connect`.
+    fn a_real_tls_configuration_error() -> tonic::transport::Error {
+        tonic::transport::Endpoint::from_shared("https://etcd.internal:2379")
+            .expect("a parsable endpoint")
+            .tls_config(tonic::transport::ClientTlsConfig::new().domain_name("etcd.internal:2379"))
+            .expect_err("a name with a port is rejected")
+    }
+
+    #[test]
+    fn a_transport_error_is_the_tls_configuration_rejected() {
+        let err: Error = CrateError::TransportError(a_real_tls_configuration_error()).into();
+        match err {
+            Error::InvalidArgument(message) => {
+                assert!(message.contains("`server_name`"), "{message}");
+            }
+            other => panic!("unexpected classification: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tls_configuration_causes_translate_to_argument_errors() {
+        let table: [(&str, &str); 6] = [
+            (
+                "invalid dns name",
+                "`server_name` must be a DNS name or an IP address, without a port",
+            ),
+            (
+                "Error parsing TLS certificate.",
+                "the CA certificate or the client certificate is not valid PEM",
+            ),
+            (
+                "Error parsing TLS private key - no RSA or PKCS8-encoded keys found.",
+                "the client key is not a valid PEM private key (PKCS#8, PKCS#1 or SEC1)",
+            ),
+            (
+                "keys may not be consistent: KeyMismatch",
+                "the client key does not match the client certificate",
+            ),
+            (
+                "no native certs found",
+                "the system has no CA certificates: pass `ca_cert`",
+            ),
+            (
+                "something else entirely",
+                "TLS configuration was rejected: something else entirely",
+            ),
+        ];
+        for (cause, expected) in table {
+            match super::translate_tls_configuration(cause) {
+                Error::InvalidArgument(message) => assert_eq!(message, expected),
+                other => panic!("unexpected classification for {cause:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_with_a_transport_error_in_its_chain_is_unavailable() {
+        // The shape of a rejected client certificate: an UNKNOWN status
+        // whose source chain carries the transport error, with the TLS
+        // alert at the bottom of it.
+        let transport = a_real_tls_configuration_error();
+        let status = tonic::Status::from_error(Box::new(transport));
+        assert_eq!(status.code(), tonic::Code::Unknown);
+        match Error::from_status(status) {
+            Error::Unavailable(message) => assert_eq!(message, "invalid dns name"),
+            other => panic!("unexpected classification: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_without_a_transport_error_keeps_its_class() {
+        // A plain server-side UNKNOWN: no transport error in the chain.
+        let err = Error::from_status(tonic::Status::new(
+            tonic::Code::Unknown,
+            "etcdserver: something else",
+        ));
+        assert_eq!(err.kind(), "server");
     }
 
     #[test]

@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -41,8 +42,9 @@ class Gateway:
     etcd answers "user name is empty".
     """
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, ssl_context: ssl.SSLContext | None = None) -> None:
         self.url = url.rstrip("/")
+        self.ssl_context = ssl_context
 
     def call(self, path: str, token: str | None = None, **body: Any) -> tuple[bool, dict]:
         payload = {key: _b64(value) if isinstance(value, bytes) else value for key, value in body.items()}
@@ -52,7 +54,7 @@ class Gateway:
             headers={"Content-Type": "application/json", **({"Authorization": token} if token else {})},
         )
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10, context=self.ssl_context) as response:
                 return True, json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             raw = error.read()
@@ -76,33 +78,46 @@ class Gateway:
         return self.root("kv/put", key=key, value=value, **extra)
 
 
-def provision_access_store(gateway: Gateway) -> None:
+def provision_access_store(gateway: Gateway, passwordless: tuple[str, ...] = ()) -> None:
     """Create the shared access store over the gateway and enable auth.
 
     `root` holds the implicit `root` role; `writer` allows reads and writes
     under `w/`, `reader` only reads under `r/`; `alice` is a writer, `bob`
-    a reader, `carol` has no roles at all.
+    a reader, `carol` has no roles at all. Names listed in `passwordless`
+    are created without a password (`noPassword: true`) — certificate-only
+    users for the mTLS fixtures.
     """
-    assert gateway.call("auth/user/add", name="root", password=ROOT_PASSWORD)[0]
-    assert gateway.call("auth/user/grant", user="root", role="root")[0]
-    assert gateway.call("auth/role/add", name="writer")[0]
-    assert gateway.call(
+
+    def _call(path: str, **body: Any) -> None:
+        ok, payload = gateway.call(path, **body)
+        assert ok, f"{path} failed: {payload}"
+
+    def _add(name: str, password: str) -> None:
+        if name in passwordless:
+            _call("auth/user/add", name=name, options={"noPassword": True})
+        else:
+            _call("auth/user/add", name=name, password=password)
+
+    _call("auth/user/add", name="root", password=ROOT_PASSWORD)
+    _call("auth/user/grant", user="root", role="root")
+    _call("auth/role/add", name="writer")
+    _call(
         "auth/role/grant",
         name="writer",
         perm={"permType": "READWRITE", "key": _b64(b"w/"), "range_end": _b64(b"w0")},
-    )[0]
-    assert gateway.call("auth/role/add", name="reader")[0]
-    assert gateway.call(
+    )
+    _call("auth/role/add", name="reader")
+    _call(
         "auth/role/grant",
         name="reader",
         perm={"permType": "READ", "key": _b64(b"r/"), "range_end": _b64(b"r0")},
-    )[0]
-    assert gateway.call("auth/user/add", name="alice", password="alicepw")[0]
-    assert gateway.call("auth/user/grant", user="alice", role="writer")[0]
-    assert gateway.call("auth/user/add", name="bob", password="bobpw")[0]
-    assert gateway.call("auth/user/grant", user="bob", role="reader")[0]
-    assert gateway.call("auth/user/add", name="carol", password="carolpw")[0]
-    assert gateway.call("auth/enable")[0]
+    )
+    _add("alice", "alicepw")
+    _call("auth/user/grant", user="alice", role="writer")
+    _add("bob", "bobpw")
+    _call("auth/user/grant", user="bob", role="reader")
+    _add("carol", "carolpw")
+    _call("auth/enable")
 
 
 def jwt_keys() -> tuple[Path, str]:

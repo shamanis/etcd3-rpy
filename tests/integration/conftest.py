@@ -18,7 +18,9 @@ import os
 os.environ.setdefault("TESTCONTAINERS_RYUK_DISABLED", "true")
 
 import shutil  # noqa: E402
+import ssl  # noqa: E402
 import subprocess  # noqa: E402
+import sys  # noqa: E402
 import urllib.request  # noqa: E402
 from collections.abc import Iterator  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -36,37 +38,57 @@ from _etcd_auth import (  # noqa: E402
     provision_access_store,
 )
 
+# The tests directory is not a package; `_pki` lives one level above.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _pki import Pki, make_pki  # noqa: E402
+
 # Pinned etcd: supported version per the project spec (3.5 line, latest patch).
 # The official image lives on gcr.io; the ghcr.io mirror does not serve 3.5.x.
 ETCD_IMAGE = "gcr.io/etcd-development/etcd:v3.5.36"
 ETCD_CLIENT_PORT = 2379
+# A second, plaintext listener the mTLS fixture provisions through: etcd's
+# own JSON gateway dials the TLS listener without a client certificate and
+# answers "tls: bad certificate" there (verified against 3.5.36), so the
+# mTLS listener cannot provision itself.
+ETCD_PROVISION_PORT = 2381
 _ETCD_COMMAND = (
     "etcd "
-    "--listen-client-urls http://0.0.0.0:2379 "
-    "--advertise-client-urls http://127.0.0.1:2379 "
+    "--listen-client-urls {scheme}://0.0.0.0:2379{extra} "
+    "--advertise-client-urls {scheme}://127.0.0.1:2379{extra} "
     "--listen-peer-urls http://0.0.0.0:2380 "
     "--initial-advertise-peer-urls http://0.0.0.0:2380 "
     "--initial-cluster default=http://0.0.0.0:2380"
 )
 
 def start_etcd(
-    extra_args: tuple[str, ...] = (), volumes: dict[str, dict[str, str]] | None = None
+    extra_args: tuple[str, ...] = (),
+    volumes: dict[str, dict[str, str]] | None = None,
+    scheme: str = "http",
+    plain_listener: bool = False,
 ) -> tuple[Any, str]:
     """Start a private etcd container; return `(container, client_url)`.
 
-    `extra_args` are appended to the server command (auth token settings);
-    `volumes` maps host paths to `{"bind": ..., "mode": ...}` mounts (the
-    JWT key files, which the etcd image cannot create itself — it has no
-    shell). The caller owns the container and must stop it explicitly with
+    `extra_args` are appended to the server command (auth token settings,
+    TLS certificate files); `volumes` maps host paths to
+    `{"bind": ..., "mode": ...}` mounts (the JWT key files or the test PKI,
+    which the etcd image cannot create itself — it has no shell);
+    `scheme` picks the client listener protocol (`https` serves TLS);
+    `plain_listener` adds a second plaintext listener on
+    ETCD_PROVISION_PORT (reachable via `container_url(container, port=...)`)
+    for provisioning an mTLS instance over the JSON gateway.
+    The caller owns the container and must stop it explicitly with
     `container.stop(force=True)` — `start()` has already been called here,
     so `with container:` would start a second container and orphan this
     one (that leak used to leave an etcd per pytest run on the host).
     """
-    command = _ETCD_COMMAND
+    extra = f",http://0.0.0.0:{ETCD_PROVISION_PORT}" if plain_listener else ""
+    command = _ETCD_COMMAND.format(scheme=scheme, extra=extra)
     if extra_args:
         command += " " + " ".join(extra_args)
     container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(ETCD_CLIENT_PORT)
+    if plain_listener:
+        container.with_exposed_ports(ETCD_PROVISION_PORT)
     container.with_command(command)
     for host_path, mount in (volumes or {}).items():
         container.with_volume_mapping(host_path, mount["bind"], mode=mount.get("mode", "ro"))
@@ -74,14 +96,13 @@ def start_etcd(
     wait_for_logs(container, "ready to serve client requests", timeout=60)
     host = container.get_container_host_ip()
     port = container.get_exposed_port(ETCD_CLIENT_PORT)
-    return container, f"http://{host}:{port}"
+    return container, f"{scheme}://{host}:{port}"
 
 
-def container_url(container: Any) -> str:
+def container_url(container: Any, scheme: str = "http", port: int = ETCD_CLIENT_PORT) -> str:
     """The client URL of a (re)started container."""
     host = container.get_container_host_ip()
-    port = container.get_exposed_port(ETCD_CLIENT_PORT)
-    return f"http://{host}:{port}"
+    return f"{scheme}://{host}:{container.get_exposed_port(port)}"
 
 
 @pytest.fixture(scope="session")
@@ -158,4 +179,119 @@ def jwt_etcd_url() -> Iterator[str]:
     finally:
         container.stop(force=True)
         shutil.rmtree(keys_dir, ignore_errors=True)
+
+
+def _gateway_ssl_context(pki: Pki) -> ssl.SSLContext:
+    """An `ssl` context trusting the test CA, for the TLS gateway."""
+    return ssl.create_default_context(cafile=str(pki.ca))
+
+
+@pytest.fixture(scope="session")
+def tls_pki() -> Iterator[Pki]:
+    """The shared test PKI; the directory is removed at session end."""
+    pki = make_pki()
+    try:
+        yield pki
+    finally:
+        shutil.rmtree(pki.dir, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def tls_etcd_url(tls_pki: Pki) -> Iterator[str]:
+    """An etcd serving TLS, authentication off."""
+    container, url = start_etcd(
+        extra_args=_tls_server_args(tls_pki, tls_pki.server),
+        volumes=tls_pki.mount(),
+        scheme="https",
+    )
+    try:
+        yield url
+    finally:
+        container.stop(force=True)
+
+
+@pytest.fixture
+def own_tls_etcd_url(tls_pki: Pki) -> Iterator[tuple[Any, str]]:
+    """A private TLS etcd a test may stop mid-run."""
+    container, url = start_etcd(
+        extra_args=_tls_server_args(tls_pki, tls_pki.server),
+        volumes=tls_pki.mount(),
+        scheme="https",
+    )
+    try:
+        yield container, url
+    finally:
+        import contextlib
+
+        with contextlib.suppress(Exception):
+            container.stop(force=True)
+
+
+@pytest.fixture
+def expired_tls_etcd_url(tls_pki: Pki) -> Iterator[str]:
+    """A private TLS etcd whose server certificate expired in 2025."""
+    container, url = start_etcd(
+        extra_args=_tls_server_args(tls_pki, tls_pki.server_expired),
+        volumes=tls_pki.mount(),
+        scheme="https",
+    )
+    try:
+        yield url
+    finally:
+        container.stop(force=True)
+
+
+def _tls_server_args(pki: Pki, certificate: Path) -> tuple[str, ...]:
+    """The server-side TLS flags pointing into the mounted PKI."""
+    return (
+        f"--cert-file={pki.container(certificate)}",
+        f"--key-file={pki.container(pki.server_key)}",
+    )
+
+
+@pytest.fixture(scope="session")
+def tls_auth_etcd_url(tls_pki: Pki) -> Iterator[str]:
+    """An etcd serving TLS with auth enabled; client certificates are not
+    checked, so the identity is the token's."""
+    container, url = start_etcd(
+        extra_args=(f"--cert-file={tls_pki.container(tls_pki.server)}",
+                    f"--key-file={tls_pki.container(tls_pki.server_key)}",
+                    *SIMPLE_TOKEN_TTL_ARGS),
+        volumes=tls_pki.mount(),
+        scheme="https",
+    )
+    try:
+        provision_access_store(Gateway(url, ssl_context=_gateway_ssl_context(tls_pki)))
+        yield url
+    finally:
+        container.stop(force=True)
+
+
+@pytest.fixture(scope="session")
+def mtls_etcd_url(tls_pki: Pki) -> Iterator[str]:
+    """An etcd serving TLS that requires client certificates, with auth
+    enabled; `alice` is a certificate-only user.
+
+    Provisioning goes through the JSON gateway on the extra plaintext
+    listener: over the mTLS listener the gateway's internal gRPC dial has
+    no client certificate to present and etcd answers "tls: bad
+    certificate" (verified against 3.5.36).
+    """
+    container, url = start_etcd(
+        extra_args=(f"--cert-file={tls_pki.container(tls_pki.server)}",
+                    f"--key-file={tls_pki.container(tls_pki.server_key)}",
+                    f"--trusted-ca-file={tls_pki.container(tls_pki.ca)}",
+                    "--client-cert-auth",
+                    *SIMPLE_TOKEN_TTL_ARGS),
+        volumes=tls_pki.mount(),
+        scheme="https",
+        plain_listener=True,
+    )
+    try:
+        provision_url = container_url(container, port=ETCD_PROVISION_PORT)
+        gateway = Gateway(provision_url)
+        provision_access_store(gateway, passwordless=("alice",))
+        yield url
+    finally:
+        container.stop(force=True)
 

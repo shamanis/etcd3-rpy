@@ -2,6 +2,7 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import os
 import typing
 __all__ = [
     "AsyncAuth",
@@ -54,9 +55,11 @@ class AsyncAuth:
         r"""
         Disable authentication cluster-wide. Repeated calls are not errors.
         """
-    def user_add(self, name: builtins.str, password: builtins.str) -> typing.Awaitable[AuthResponse]:
+    def user_add(self, name: builtins.str, password: typing.Optional[builtins.str] = None) -> typing.Awaitable[AuthResponse]:
         r"""
-        Create a user with a password. A duplicate name is `EtcdRequestError`.
+        Create a user with a password — or, without one, a user that can
+        only log in with a client certificate whose CN is the name. A
+        duplicate name is `EtcdRequestError`.
         """
     def user_get(self, name: builtins.str) -> typing.Awaitable[UserGetResponse]:
         r"""
@@ -134,7 +137,7 @@ class AsyncClient:
         permissions.
         """
     @classmethod
-    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None) -> typing.Awaitable[AsyncClient]:
+    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None, ca_cert: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, cert: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, key: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, server_name: typing.Optional[builtins.str] = None) -> typing.Awaitable[AsyncClient]:
         r"""
         Open a connection to one or more etcd endpoints.
         
@@ -144,6 +147,15 @@ class AsyncClient:
         rejected credentials are `EtcdAuthFailed` right there, an
         unreachable etcd `EtcdUnavailable`. The token stays inside the
         library: it is attached and renewed on its own.
+        
+        An `https://` endpoint connects over TLS; `http://` or a bare
+        address stays plaintext. `ca_cert` is the PEM file of the CA that
+        signed the etcd certificate (without it the system trust store
+        verifies the server); `cert` and `key` present a client certificate
+        — with them and without credentials the client acts as the etcd
+        user named by the certificate's CN. `server_name` overrides the
+        name the server certificate is verified against. The files are
+        read once, here; the handshake cannot be turned off.
         """
     def close(self) -> typing.Awaitable[None]:
         r"""
@@ -324,9 +336,11 @@ class Auth:
         r"""
         Disable authentication cluster-wide. Repeated calls are not errors.
         """
-    def user_add(self, name: builtins.str, password: builtins.str) -> AuthResponse:
+    def user_add(self, name: builtins.str, password: typing.Optional[builtins.str] = None) -> AuthResponse:
         r"""
-        Create a user with a password. A duplicate name is `EtcdRequestError`.
+        Create a user with a password — or, without one, a user that can
+        only log in with a client certificate whose CN is the name. A
+        duplicate name is `EtcdRequestError`.
         """
     def user_get(self, name: builtins.str) -> UserGetResponse:
         r"""
@@ -416,7 +430,7 @@ class Client:
         permissions.
         """
     @classmethod
-    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None) -> Client:
+    def connect(cls, endpoints: typing.Sequence[builtins.str], *, user: typing.Optional[builtins.str] = None, password: typing.Optional[builtins.str] = None, ca_cert: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, cert: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, key: typing.Optional[builtins.str | os.PathLike[builtins.str]] = None, server_name: typing.Optional[builtins.str] = None) -> Client:
         r"""
         Open a connection to one or more etcd endpoints.
         
@@ -426,6 +440,15 @@ class Client:
         rejected credentials are `EtcdAuthFailed` right there, an
         unreachable etcd `EtcdUnavailable`. The token stays inside the
         library: it is attached and renewed on its own.
+        
+        An `https://` endpoint connects over TLS; `http://` or a bare
+        address stays plaintext. `ca_cert` is the PEM file of the CA that
+        signed the etcd certificate (without it the system trust store
+        verifies the server); `cert` and `key` present a client certificate
+        — with them and without credentials the client acts as the etcd
+        user named by the certificate's CN. `server_name` overrides the
+        name the server certificate is verified against. The files are
+        read once, here; the handshake cannot be turned off.
         """
     def close(self) -> None:
         r"""

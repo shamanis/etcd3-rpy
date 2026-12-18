@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- TLS on both clients: an `https://` endpoint connects over TLS; the
+  scheme of every endpoint decides its transport, so TLS arguments
+  (`ca_cert`, `cert`, `key`, `server_name`) require `https://` addresses
+  and `https://` never shares a list with plaintext ones. The server
+  certificate is always verified — against `ca_cert` when given, against
+  the system trust store otherwise, and against the endpoint address or
+  `server_name`; there is no way to turn the verification off. The files
+  are read and checked once, in `connect`: a missing or non-PEM file, a
+  certificate without its key (and vice versa), a key that does not
+  match the certificate, an empty `server_name` and TLS arguments on a
+  plaintext address raise `EtcdInvalidArgument` before anything touches
+  the network. A failed handshake raises `EtcdUnavailable` with the
+  cause in the message (`UnknownIssuer`, `certificate not valid for
+  name ...`, `certificate expired`, `tls handshake eof`,
+  `received fatal alert: CertificateRequired` / `UnknownCA`). TLS runs
+  on rustls inside the wheel — no OpenSSL, and the system roots are
+  read at runtime.
+- Certificate login: on a cluster that checks client certificates, a
+  client connected with `cert` and `key` but no credentials acts as the
+  etcd user named by the certificate's CN — no `Authenticate`, no
+  token, so nothing expires for it. The user it logs in as is created
+  without a password: `auth.user_add(name)` now takes `password=None`
+  and creates a certificate-only user (a password login is refused for
+  it for good, and `user_change_password` does not change that, as etcd
+  decides). Passing credentials together with a certificate connects
+  as the credentials' user — etcd reads the token first.
 - Authentication on both clients: `connect` accepts `user=` and
   `password=` and performs the single `Authenticate` RPC itself — a
   rejected password is `EtcdAuthFailed` right in `connect`, while
@@ -37,7 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EtcdAuthFailed` `PERMISSION_DENIED`.
 - A `__notes__` hint on the credential-less client's
   `EtcdAuthFailed` "user name is empty": pass `user` and `password` to
-  `connect`.
+  `connect`, or connect with a client certificate whose CN names an
+  etcd user.
 - Leases on both clients: `client.lease.grant(ttl, *, lease_id=0)`
   returns the identifier etcd chose (its `ttl` is never below the server
   minimum), `revoke(id)` deletes every attached key, `time_to_live(id,
@@ -83,6 +110,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EtcdRequestError` with the gRPC `code`. `PutResponse` gained
   `prev_kv`, and `GetResponse`, `DeleteResponse`, `CompactionResponse`
   are new.
+
+### Changed
+
+- An `https://` endpoint address used to be rejected as an unsupported
+  address; it now connects over TLS (see Added). Errors of a rejected
+  TLS configuration surface as `EtcdInvalidArgument` from `connect`
+  (they were unreachable before), and a client certificate the server
+  rejects — as `EtcdUnavailable` with the TLS alert in the message
+  instead of `EtcdServerError [UNKNOWN] "transport error"`.
 
 ### Fixed
 

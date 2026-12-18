@@ -15,6 +15,7 @@ pub mod model;
 pub mod process;
 mod range;
 pub mod stream;
+pub mod tls;
 pub mod txn;
 pub mod watch;
 
