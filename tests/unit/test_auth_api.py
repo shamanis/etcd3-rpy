@@ -100,6 +100,14 @@ def test_no_token_names_in_the_public_api() -> None:
             assert "authenticate" not in name.lower(), (cls, name)
 
 
+def test_user_add_password_defaults_to_none() -> None:
+    # `None` creates a certificate-only user; an empty string stays a user
+    # with the empty password, as before.
+    for cls in (etcd3_rpy.Auth, etcd3_rpy.AsyncAuth):
+        parameters = inspect.signature(cls.user_add).parameters
+        assert parameters["password"].default is None
+
+
 def test_one_sided_credentials_are_rejected_without_a_connection() -> None:
     # A dead address: any network attempt would surface as EtcdUnavailable
     # (or hang), an EtcdInvalidArgument proves the check ran first.

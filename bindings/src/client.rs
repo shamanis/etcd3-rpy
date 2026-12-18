@@ -4,9 +4,11 @@
 //! through the bridge, the sync one with `block_on` on the sync runtime.
 //! Leaving the context manager closes the client.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use etcd3_rpy_core::client::Client as CoreClient;
+use etcd3_rpy_core::tls::{self, TlsArguments};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -18,6 +20,23 @@ use crate::lease::{AsyncLease, Lease};
 use crate::runtime::block_on_detached;
 use crate::watch::{AsyncWatch, Watch};
 use etcd3_rpy_core::auth::Credentials;
+
+/// Validate the four optional TLS arguments of `connect`. The paths are
+/// read and the files are checked inside `connect`, once.
+fn tls_arguments(
+    ca_cert: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    server_name: Option<String>,
+) -> PyResult<TlsArguments> {
+    TlsArguments::new(
+        ca_cert.as_deref(),
+        cert.as_deref(),
+        key.as_deref(),
+        server_name.as_deref(),
+    )
+    .map_err(crate::exceptions::map_core_error)
+}
 
 /// The async client.
 #[gen_stub_pyclass]
@@ -38,24 +57,58 @@ impl AsyncClient {
     /// rejected credentials are `EtcdAuthFailed` right there, an
     /// unreachable etcd `EtcdUnavailable`. The token stays inside the
     /// library: it is attached and renewed on its own.
+    ///
+    /// An `https://` endpoint connects over TLS; `http://` or a bare
+    /// address stays plaintext. `ca_cert` is the PEM file of the CA that
+    /// signed the etcd certificate (without it the system trust store
+    /// verifies the server); `cert` and `key` present a client certificate
+    /// — with them and without credentials the client acts as the etcd
+    /// user named by the certificate's CN. `server_name` overrides the
+    /// name the server certificate is verified against. The files are
+    /// read once, here; the handshake cannot be turned off.
     #[classmethod]
-    #[pyo3(signature = (endpoints, *, user=None, password=None))]
+    #[pyo3(signature = (endpoints, *, user=None, password=None, ca_cert=None, cert=None, key=None, server_name=None))]
     #[gen_stub(override_return_type(
         type_repr = "typing.Awaitable[AsyncClient]",
         imports = ("typing"),
     ))]
+    // The keyword arguments mirror the Python `connect` one to one.
+    #[allow(clippy::too_many_arguments)]
     fn connect<'py>(
         _cls: &Bound<'py, PyType>,
         py: Python<'py>,
         endpoints: Vec<String>,
         user: Option<String>,
         password: Option<String>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        ca_cert: Option<PathBuf>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        cert: Option<PathBuf>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        key: Option<PathBuf>,
+        server_name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let credentials = Credentials::validate(user.as_deref(), password.as_deref())
             .map_err(crate::exceptions::map_core_error)?;
+        // Checked synchronously: every TLS setup mistake is an argument
+        // error raised from this call, before any runtime is touched.
+        let tls = {
+            let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+            tls::prepare(&refs, Some(tls_arguments(ca_cert, cert, key, server_name)?))
+                .map_err(crate::exceptions::map_core_error)?
+        };
         future_into_py(py, async move {
             let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
-            let client = CoreClient::connect(&refs, credentials).await?;
+            let client = CoreClient::connect(&refs, credentials, tls).await?;
             Ok(AsyncClient {
                 core: Arc::new(client),
             })
@@ -158,20 +211,54 @@ impl Client {
     /// rejected credentials are `EtcdAuthFailed` right there, an
     /// unreachable etcd `EtcdUnavailable`. The token stays inside the
     /// library: it is attached and renewed on its own.
+    ///
+    /// An `https://` endpoint connects over TLS; `http://` or a bare
+    /// address stays plaintext. `ca_cert` is the PEM file of the CA that
+    /// signed the etcd certificate (without it the system trust store
+    /// verifies the server); `cert` and `key` present a client certificate
+    /// — with them and without credentials the client acts as the etcd
+    /// user named by the certificate's CN. `server_name` overrides the
+    /// name the server certificate is verified against. The files are
+    /// read once, here; the handshake cannot be turned off.
     #[classmethod]
-    #[pyo3(signature = (endpoints, *, user=None, password=None))]
+    #[pyo3(signature = (endpoints, *, user=None, password=None, ca_cert=None, cert=None, key=None, server_name=None))]
+    // The keyword arguments mirror the Python `connect` one to one.
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         endpoints: Vec<String>,
         user: Option<String>,
         password: Option<String>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        ca_cert: Option<PathBuf>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        cert: Option<PathBuf>,
+        #[gen_stub(override_type(
+            type_repr = "typing.Optional[builtins.str | os.PathLike[builtins.str]]",
+            imports = ("os", "typing"),
+        ))]
+        key: Option<PathBuf>,
+        server_name: Option<String>,
     ) -> PyResult<Client> {
         let credentials = Credentials::validate(user.as_deref(), password.as_deref())
             .map_err(crate::exceptions::map_core_error)?;
+        // Checked synchronously: every TLS setup mistake is an argument
+        // error raised from this call, before any runtime is touched.
+        let tls = {
+            let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+            tls::prepare(&refs, Some(tls_arguments(ca_cert, cert, key, server_name)?))
+                .map_err(crate::exceptions::map_core_error)?
+        };
         block_on_detached(py, async move {
             let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
-            let client = CoreClient::connect(&refs, credentials).await?;
+            let client = CoreClient::connect(&refs, credentials, tls).await?;
             Ok(Client {
                 core: Arc::new(client),
             })

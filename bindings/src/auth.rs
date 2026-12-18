@@ -225,7 +225,10 @@ impl AsyncAuth {
         })
     }
 
-    /// Create a user with a password. A duplicate name is `EtcdRequestError`.
+    /// Create a user with a password — or, without one, a user that can
+    /// only log in with a client certificate whose CN is the name. A
+    /// duplicate name is `EtcdRequestError`.
+    #[pyo3(signature = (name, password=None))]
     #[gen_stub(override_return_type(
         type_repr = "typing.Awaitable[AuthResponse]",
         imports = ("typing"),
@@ -234,14 +237,14 @@ impl AsyncAuth {
         &self,
         py: Python<'py>,
         name: &str,
-        password: &str,
+        password: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.core.clone();
         let name = name.to_string();
-        let password = password.to_string();
+        let password = password.map(str::to_string);
         future_into_py(py, async move {
             client
-                .auth_user_add(&name, &password)
+                .auth_user_add(&name, password.as_deref())
                 .await
                 .map(AuthResponse::new)
         })
@@ -493,14 +496,22 @@ impl Auth {
         })
     }
 
-    /// Create a user with a password. A duplicate name is `EtcdRequestError`.
-    fn user_add(&self, py: Python<'_>, name: &str, password: &str) -> PyResult<AuthResponse> {
+    /// Create a user with a password — or, without one, a user that can
+    /// only log in with a client certificate whose CN is the name. A
+    /// duplicate name is `EtcdRequestError`.
+    #[pyo3(signature = (name, password=None))]
+    fn user_add(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        password: Option<&str>,
+    ) -> PyResult<AuthResponse> {
         let client = self.core.clone();
         let name = name.to_string();
-        let password = password.to_string();
+        let password = password.map(str::to_string);
         block_on_detached(py, async move {
             client
-                .auth_user_add(&name, &password)
+                .auth_user_add(&name, password.as_deref())
                 .await
                 .map(AuthResponse::new)
         })

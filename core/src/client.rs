@@ -181,6 +181,15 @@ impl Client {
     /// `connect`: rejected credentials are [`Error::AuthFailed`] there,
     /// an unreachable etcd [`Error::Unavailable`].
     ///
+    /// The TLS options come from [`crate::tls::prepare`], which checked
+    /// the endpoint scheme rule and read the files — `Some` exactly when
+    /// the endpoint list is `https://`-only, so a failed TLS handshake
+    /// surfaces as [`Error::Unavailable`] from the first operation, or
+    /// from `connect` itself with credentials. A direct caller that skips
+    /// `prepare` still gets working TLS: an `https://` list falls back to
+    /// the system trust store instead of the crate's empty default, which
+    /// would trust no certificate at all.
+    ///
     /// # Errors
     /// An empty endpoint list or an unparsable address is an
     /// [`Error::InvalidArgument`]; the authentication failure of the
@@ -188,17 +197,30 @@ impl Client {
     pub async fn connect(
         endpoints: &[&str],
         credentials: Option<Credentials>,
+        tls: Option<etcd_client::TlsOptions>,
     ) -> Result<Self, Error> {
         if endpoints.is_empty() {
             return Err(Error::InvalidArgument(
                 "at least one endpoint address is required".to_string(),
             ));
         }
-        let options = credentials.as_ref().map(|c| {
+        let mut options = credentials.as_ref().map(|c| {
             etcd_client::ConnectOptions::new()
                 .with_user(c.user.clone(), c.password.clone())
                 .with_auto_token_refresh(true)
         });
+        if let Some(tls_options) = tls {
+            options = Some(match options {
+                Some(built) => built.with_tls(tls_options),
+                None => etcd_client::ConnectOptions::new().with_tls(tls_options),
+            });
+        } else if endpoints
+            .iter()
+            .any(|endpoint| endpoint.starts_with("https://"))
+        {
+            let tls_options = crate::tls::TlsArguments::default().build_options()?;
+            options = Some(etcd_client::ConnectOptions::new().with_tls(tls_options));
+        }
         let inner = CrateClient::connect(endpoints.to_vec(), options).await?;
         Ok(Self {
             state: Arc::new(ClientState {
@@ -685,17 +707,31 @@ impl Client {
         Ok(AuthResponse::from(response))
     }
 
-    /// Create a user with a password. A duplicate name is
-    /// [`Error::RequestRejected`] with `FAILED_PRECONDITION`.
-    pub async fn auth_user_add(&self, name: &str, password: &str) -> Result<AuthResponse, Error> {
+    /// Create a user with a password, or — with `password: None` — a user
+    /// that can only log in with a client certificate whose CN is the name.
+    /// A duplicate name is [`Error::RequestRejected`] with
+    /// `FAILED_PRECONDITION`.
+    pub async fn auth_user_add(
+        &self,
+        name: &str,
+        password: Option<&str>,
+    ) -> Result<AuthResponse, Error> {
         self.check_usable()?;
         validate_name(name, "user")?;
+        let password = password.map(str::to_string);
         let response = self
             .state
             .with_token_retry(|| {
-                Box::pin(async {
+                let name = name.to_string();
+                let password = password.clone();
+                Box::pin(async move {
                     let mut auth = self.state.auth_client()?;
-                    auth.user_add(name.to_string(), password.to_string(), None)
+                    let options = password
+                        .is_none()
+                        .then(etcd_client::UserAddOptions::new)
+                        .map(etcd_client::UserAddOptions::with_no_pwd);
+                    let password = password.unwrap_or_default();
+                    auth.user_add(name, password, options)
                         .await
                         .map_err(Error::from)
                 })
@@ -1061,7 +1097,7 @@ mod tests {
         let cases: Vec<PendingCase<'_>> = vec![
             Box::pin(async { client.auth_enable().await.map(|_| ()) }),
             Box::pin(async { client.auth_disable().await.map(|_| ()) }),
-            Box::pin(async { client.auth_user_add("u", "p").await.map(|_| ()) }),
+            Box::pin(async { client.auth_user_add("u", Some("p")).await.map(|_| ()) }),
             Box::pin(async { client.auth_user_get("u").await.map(|_| ()) }),
             Box::pin(async { client.auth_user_list().await.map(|_| ()) }),
             Box::pin(async { client.auth_user_delete("u").await.map(|_| ()) }),
@@ -1096,8 +1132,12 @@ mod tests {
         // A hand-built client without a connection: any early rejection
         // proves the check ran before the wire.
         let client = manual_client(ProcessGuard::new(), false);
-        let empty_user = expect_err(client.auth_user_add("", "p")).await;
+        let empty_user = expect_err(client.auth_user_add("", Some("p"))).await;
         assert!(matches!(empty_user, Error::InvalidArgument(_)));
+        // Both password shapes pass the argument check: a certificate-only
+        // user and a user with the empty password.
+        client.auth_user_add("u", None).await.unwrap_err();
+        client.auth_user_add("u", Some("")).await.unwrap_err();
         let bad_role_name = expect_err(client.auth_user_grant_role("u", "")).await;
         assert!(matches!(bad_role_name, Error::InvalidArgument(_)));
         let empty_role_get = expect_err(client.auth_role_get("")).await;
@@ -1123,13 +1163,13 @@ mod tests {
 
     #[tokio::test]
     async fn empty_endpoints_are_invalid_arguments() {
-        let err = expect_err(Client::connect(&[], None)).await;
+        let err = expect_err(Client::connect(&[], None, None)).await;
         assert!(matches!(err, Error::InvalidArgument(_)));
     }
 
     #[tokio::test]
     async fn unparsable_endpoint_is_invalid_argument() {
-        let err = expect_err(Client::connect(&["http://a b"], None)).await;
+        let err = expect_err(Client::connect(&["http://a b"], None, None)).await;
         assert!(matches!(err, Error::InvalidArgument(_)));
     }
 

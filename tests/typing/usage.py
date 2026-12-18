@@ -5,6 +5,7 @@ This file is part of the mypy run in `make ci`; a stub that loses a type
 """
 
 import asyncio
+import sys
 from etcd3_rpy import (
     AsyncClient,
     AsyncKeepAliveStream,
@@ -239,6 +240,41 @@ def hold_registration_alive_sync(endpoints: list[str], key: bytes) -> bool:
         return renewed
 
 
+async def connect_over_tls(endpoint: str) -> bytes:
+    """The TLS arguments of `connect`: the paths take str or PathLike,
+    `server_name` overrides the verified name, and the certificate-only
+    user management goes through `user_add` without a password."""
+    from pathlib import Path
+
+    async with await AsyncClient.connect(
+        [endpoint],
+        ca_cert=Path("ca.pem"),
+        cert="client.pem",
+        key=Path("client-key.pem"),
+        server_name="etcd.internal",
+    ) as client:
+        await client.kv.put(b"tls/ready", b"1")
+        read: KeyValue | None = await client.kv.get(b"tls/ready")
+        if read is None:
+            raise AssertionError("the key must exist after the put")
+        return read.value
+
+
+def connect_over_tls_sync(endpoint: str) -> None:
+    """The sync twin: the same arguments, the same certificate-only user."""
+    from pathlib import Path
+
+    with Client.connect(
+        [endpoint],
+        ca_cert=Path("ca.pem"),
+        cert="client.pem",
+        key="client-key.pem",
+    ) as client:
+        # A user that can only log in with a certificate.
+        client.auth.user_add("certuser")
+        client.auth.user_grant_role("certuser", "writer")
+
+
 async def manage_access_store(endpoint: str) -> None:
     """The Auth sub-API with credentials at connect: the manager enables
     authentication, adds a user and a role, reads the stored permission.
@@ -315,6 +351,9 @@ def main() -> None:
         hold_registration_alive_sync(["http://127.0.0.1:2379"], b"typing/lease")
         asyncio.run(manage_access_store("http://127.0.0.1:2379"))
         manage_access_store_sync("http://127.0.0.1:2379")
+        if "--tls" in sys.argv:
+            asyncio.run(connect_over_tls("https://127.0.0.1:2379"))
+            connect_over_tls_sync("https://127.0.0.1:2379")
     except EtcdError:
         pass
 

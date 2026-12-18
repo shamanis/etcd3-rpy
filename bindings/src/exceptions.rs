@@ -140,14 +140,18 @@ pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
     };
     match built {
         Ok(instance) => {
-            // The error of a credential-less client against a secured
-            // cluster reads "user name is empty", which says nothing about
-            // the fix; point at `connect` without touching the etcd text
-            // (issue etcd3-py#41 made this error look like broken auth).
+            // The error of a client without a token or a certificate
+            // against a secured cluster reads "user name is empty", which
+            // says nothing about the fix; point at both paths of `connect`
+            // without touching the etcd text (issue etcd3-py#41 made this
+            // error look like broken auth).
             if needs_hint {
                 let _ = instance.call_method1(
                     "add_note",
-                    ("etcd requires authentication: pass `user` and `password` to `connect`",),
+                    (
+                        "etcd requires authentication: pass `user` and `password` to `connect`, \
+                         or connect with a client certificate whose CN names an etcd user",
+                    ),
                 );
             }
             PyErr::from_value(instance)

@@ -17,7 +17,10 @@ crate-type = ["rlib"]
 # `pub-response-field` exposes the crate's protobuf structs so the model
 # conversion can be unit-tested against constructed values (the wrappers
 # themselves have no public constructors); nothing of it is re-exported.
-etcd-client = { version = "=0.21.1", features = ["pub-response-field"] }
+# `tls` (rustls with the ring provider) and `tls-native-roots` (the system
+# trust store, loaded at runtime) provide the https:// transport; the crate
+# takes PEM bytes, no OpenSSL involved.
+etcd-client = { version = "=0.21.1", features = ["pub-response-field", "tls", "tls-native-roots"] }
 # Only for classifying gRPC status codes in errors; version follows etcd-client.
 tonic = "0.14"
 # The event stream's reader, buffer permits and wake-up channel run on the

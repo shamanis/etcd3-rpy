@@ -539,9 +539,95 @@ silently. It ends with `EtcdAuthFailed` only when the credentials are no
 longer valid or the client is closed. A watch denied by access control
 raises in the `watch` call itself — a stream is never returned silently.
 
-> **Without TLS the credentials travel to etcd in clear text.** TLS and
-> certificate-based users are the next step; run auth over a trusted
-> network until then.
+Over `https://` endpoints (next section) the same credentials travel
+encrypted.
+
+### Connecting over TLS
+
+An `https://` endpoint connects over TLS; `http://` or a bare address
+stays plaintext — the scheme decides, not the arguments. The server
+certificate is always verified: against `ca_cert` when given, against
+the system trust store otherwise, and against the endpoint address or
+`server_name`. There is no way to turn the verification off.
+
+```python
+import asyncio
+
+from etcd3_rpy import AsyncClient
+
+
+async def main() -> None:
+    # ca_cert names the PEM file of the CA that signed the etcd
+    # certificate; without it the system trust store verifies the server.
+    async with await AsyncClient.connect(
+        ["https://127.0.0.1:2379"], ca_cert="ca.pem"
+    ) as client:
+        await client.kv.put(b"tls", b"ok")
+        stored = await client.kv.get(b"tls")
+        assert stored is not None and stored.value == b"ok"
+
+
+asyncio.run(main())
+```
+
+A failed handshake raises `EtcdUnavailable` with the cause in the
+message: `invalid peer certificate: UnknownIssuer` — the certificate is
+not signed by your `ca_cert` (or you forgot it); `certificate not valid
+for name ...` — the endpoint address is not in the certificate (set
+`server_name` when etcd sits behind an IP address or a proxy);
+`certificate expired`; `tls handshake eof` — that etcd is not speaking
+TLS at all; `received fatal alert: CertificateRequired` — the server
+checks client certificates and you did not present one. Mistakes in the
+arguments themselves — a missing file, a key that does not match the
+certificate, TLS arguments on a plaintext address — raise
+`EtcdInvalidArgument` from `connect` before anything touches the network.
+
+A client certificate is also a way in. On a cluster that checks client
+certificates, the CN of a verified certificate acts as the etcd user
+name — no password, no token:
+
+```python
+import asyncio
+
+from etcd3_rpy import AsyncClient
+
+
+async def main() -> None:
+    # One-time setup as root (the CN of the certificate names the user):
+    # auth is still off here, so the certificate only proves the channel.
+    async with await AsyncClient.connect(
+        ["https://127.0.0.1:2379"],
+        ca_cert="ca.pem",
+        cert="admin.pem",
+        key="admin-key.pem",
+    ) as admin:
+        await admin.auth.user_add("root", "rootpw")
+        await admin.auth.user_grant_role("root", "root")
+        # A user that can only log in with a certificate.
+        await admin.auth.user_add("app")
+        await admin.auth.role_add("writer")
+        await admin.auth.role_grant_permission("writer", b"app/", "READWRITE", prefix=True)
+        await admin.auth.user_grant_role("app", "writer")
+        await admin.auth.enable()
+
+    # The application logs in with its own certificate: the CN is the
+    # user, and its roles decide the rights.
+    async with await AsyncClient.connect(
+        ["https://127.0.0.1:2379"],
+        ca_cert="ca.pem",
+        cert="client.pem",
+        key="client-key.pem",
+    ) as app:
+        await app.kv.put(b"app/settings", b"v")
+
+
+asyncio.run(main())
+```
+
+The user a certificate logs in as is created without a password —
+`user_add("app")` with no second argument. Such a user cannot log in by
+password, and `user_change_password` does not change that: etcd keeps it
+certificate-only.
 
 ### Errors
 
@@ -550,7 +636,7 @@ library can raise. Branch by class, and by `code` for the status errors:
 
 | Exception | Base classes | When |
 | --- | --- | --- |
-| `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network |
+| `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network, or the TLS handshake failed — the cause is in the message |
 | `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
 | `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), auth is off (`FAILED_PRECONDITION`) |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
@@ -592,7 +678,10 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
   lost lease is `EtcdLeaseExpired` on both clients.
 - Auth: credentials at `connect` with automatic token renewal, and the
   `auth` sub-API — enabling and disabling authentication, users, roles
-  and permissions on both clients. TLS lands next.
+  and permissions on both clients.
+- TLS: `https://` endpoints with `ca_cert`, a client `cert`/`key` pair
+  and `server_name` on both clients; certificate login for passwordless
+  users.
 - Cluster and maintenance APIs, and the compatibility shims
   land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
