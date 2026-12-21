@@ -184,6 +184,12 @@ impl Error {
         }
         let code = Code::from(status.code());
         let message = status.message().to_string();
+        // A member being removed answers "raft: stopped" while its
+        // process is still shutting down: it no longer serves requests,
+        // which is a network failure, not a server bug.
+        if code == Code::Unknown && message.starts_with("raft: stopped") {
+            return Error::Unavailable(message);
+        }
         match code {
             Code::Unavailable => Error::Unavailable(message),
             Code::Unauthenticated | Code::PermissionDenied => Error::AuthFailed { code, message },
@@ -253,13 +259,18 @@ const TRANSPORT_MESSAGE_PREFIXES: [&str; 4] = [
 /// of etcd 3.5.36, matched by prefix; management refusals ("user name
 /// already exists", "role name not found", "invalid auth management",
 /// "root user does not exist") are deliberately absent: a refused request
-/// is a `RequestRejected`, not an identity failure.
-const AUTH_MESSAGE_PREFIXES: [&str; 5] = [
+/// is a `RequestRejected`, not an identity failure. The maintenance calls
+/// are refused differently from data calls: without the `root` role with
+/// `UNKNOWN` "auth: permission denied", without an identity with `UNKNOWN`
+/// "auth: user name is empty".
+const AUTH_MESSAGE_PREFIXES: [&str; 7] = [
     "etcdserver: user name is empty",
     "etcdserver: authentication failed",
     "etcdserver: revision of auth store is old",
     "etcdserver: authentication is not enabled",
     "auth: authentication failed",
+    "auth: permission denied",
+    "auth: user name is empty",
 ];
 
 fn is_auth_message(message: &str) -> bool {
@@ -449,6 +460,41 @@ mod tests {
             let err = Error::from_status(tonic::Status::new(tonic_code, "boom"));
             assert_eq!(err.kind(), expected, "{tonic_code:?}");
         }
+    }
+
+    #[test]
+    fn maintenance_refusals_without_rights_are_auth_failures() {
+        // etcd refuses defragmentation, snapshot and hash of a caller
+        // without the `root` role with UNKNOWN "auth: permission denied",
+        // and of a caller without an identity with UNKNOWN "auth: user
+        // name is empty" (both verified against 3.5.36): identity
+        // failures, not server bugs.
+        for text in ["auth: permission denied", "auth: user name is empty"] {
+            let err = Error::from_status(tonic::Status::new(tonic::Code::Unknown, text));
+            match err {
+                Error::AuthFailed { code, message } => {
+                    assert_eq!(code.name(), "UNKNOWN");
+                    assert_eq!(message, text);
+                }
+                other => panic!("unexpected classification of {text:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_member_answers_unavailable() {
+        // A member just removed from the cluster answers "raft: stopped"
+        // for the couple of seconds its process takes to exit: the
+        // address no longer serves requests, which is a network failure.
+        let err = Error::from_status(tonic::Status::new(tonic::Code::Unknown, "raft: stopped"));
+        match &err {
+            Error::Unavailable(message) => assert_eq!(message, "raft: stopped"),
+            other => panic!("unexpected classification: {other:?}"),
+        }
+        assert!(err.is_disconnect());
+        // Any other UNKNOWN text stays a server failure, as before.
+        let err = Error::from_status(tonic::Status::new(tonic::Code::Unknown, "raft: stopping"));
+        assert!(matches!(err, Error::ServerFailed { .. }), "got {err:?}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ This file is part of the mypy run in `make ci`; a stub that loses a type
 import asyncio
 import sys
 from etcd3_rpy import (
+    Alarm,
     AsyncClient,
     AsyncKeepAliveStream,
     AsyncWatchStream,
@@ -20,11 +21,14 @@ from etcd3_rpy import (
     EtcdWatchInterrupted,
     Event,
     GetResponse,
+    HashKVResponse,
     KeyValue,
     LeaseGrantResponse,
     LeaseKeepAliveResponse,
     LeaseTimeToLiveResponse,
+    Member,
     PutResponse,
+    Status,
     TxnOp,
     TxnResponse,
     prefix_range_end,
@@ -240,6 +244,62 @@ def hold_registration_alive_sync(endpoints: list[str], key: bytes) -> bool:
         return renewed
 
 
+async def cluster_and_maintenance(endpoints: list[str]) -> None:
+    """The cluster and maintenance sub-APIs: every new operation, with the
+    addressed member spelled as one of the `connect` addresses."""
+    address = endpoints[0]
+    async with await AsyncClient.connect(endpoints) as client:
+        members: list[Member] = await client.cluster.member_list()
+        assert members
+        added: Member = await client.cluster.member_add(["http://new:2380"], learner=False)
+        learner: Member = await client.cluster.member_add(["http://learner:2380"], learner=True)
+        assert learner.is_learner
+        after_update: list[Member] = await client.cluster.member_update(
+            added.id, ["http://moved:2380"]
+        )
+        assert after_update
+        after_promote: list[Member] = await client.cluster.member_promote(learner.id)
+        assert after_promote
+        remaining: list[Member] = await client.cluster.member_remove(added.id)
+        assert remaining
+
+        status: Status = await client.maintenance.status()
+        assert status.leader >= 0 and status.errors == []
+        addressed: Status = await client.maintenance.status(endpoint=address)
+        assert addressed.version.startswith("3.")
+        await client.maintenance.defragment(endpoint=address)
+        hash_kv: HashKVResponse = await client.maintenance.hash_kv(1, endpoint=address)
+        assert hash_kv.compact_revision >= -1
+        alarms: list[Alarm] = await client.maintenance.alarms()
+        for alarm in alarms:
+            name: str = alarm.alarm
+            assert isinstance(name, str)
+        disarmed: list[Alarm] = await client.maintenance.disarm_alarm()
+        if alarms:
+            disarmed = await client.maintenance.disarm_alarm(alarm=alarms[0])
+        assert isinstance(disarmed, list)
+        await client.maintenance.move_leader(members[0].id)
+        async for chunk in await client.maintenance.snapshot(endpoint=address):
+            assert isinstance(chunk, bytes)
+
+
+def cluster_and_maintenance_sync(endpoints: list[str]) -> None:
+    """The same operations without `await`; the snapshot is an iterator."""
+    with Client.connect(endpoints) as client:
+        member: Member = client.cluster.member_add(["http://new:2380"], learner=True)
+        client.cluster.member_promote(member.id)
+        client.cluster.member_remove(member.id)
+        status: Status = client.maintenance.status()
+        assert status.db_size >= 0
+        client.maintenance.defragment()
+        hash_kv: HashKVResponse = client.maintenance.hash_kv(1)
+        assert hash_kv.hash >= 0
+        client.maintenance.disarm_alarm()
+        client.maintenance.move_leader(1)
+        chunks: list[bytes] = list(client.maintenance.snapshot())
+        assert all(isinstance(chunk, bytes) for chunk in chunks)
+
+
 async def connect_over_tls(endpoint: str) -> bytes:
     """The TLS arguments of `connect`: the paths take str or PathLike,
     `server_name` overrides the verified name, and the certificate-only
@@ -351,6 +411,8 @@ def main() -> None:
         hold_registration_alive_sync(["http://127.0.0.1:2379"], b"typing/lease")
         asyncio.run(manage_access_store("http://127.0.0.1:2379"))
         manage_access_store_sync("http://127.0.0.1:2379")
+        asyncio.run(cluster_and_maintenance(["http://127.0.0.1:2379"]))
+        cluster_and_maintenance_sync(["http://127.0.0.1:2379"])
         if "--tls" in sys.argv:
             asyncio.run(connect_over_tls("https://127.0.0.1:2379"))
             connect_over_tls_sync("https://127.0.0.1:2379")

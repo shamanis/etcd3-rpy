@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The `cluster` sub-API on both clients: `member_list`, `member_add`
+  (`learner=True` for a member without a vote), `member_remove`,
+  `member_update` and `member_promote`. A registered member is started by
+  the caller against the peer URLs `member_add` returned; a removed
+  member's process exits on its own. The addresses passed to `connect`
+  never change by themselves.
+- The `maintenance` sub-API on both clients: `status` (version, database
+  sizes, leader, raft progress, alarms, the learner flag), `defragment`,
+  `snapshot` as a stream of chunks that forms the database file the etcd
+  tools accept, `hash_kv` (the hash of the keys up to a revision with the
+  compaction boundary), `alarms`, `disarm_alarm` (one alarm, or every
+  active one by one — etcd silently ignores "all members, all types"),
+  and `move_leader`, which finds the leader among the `connect`
+  addresses itself.
+- Per-member addressing: `status`, `defragment`, `snapshot` and
+  `hash_kv` take a keyword-only `endpoint` — one of the addresses passed
+  to `connect`; without it a member chosen by the connection answers.
+- `Member`, `Status`, `HashKVResponse`, `Alarm` and the snapshot streams
+  (`AsyncSnapshotStream` / `SnapshotStream`) in the package exports and
+  the type stubs.
+
+### Changed
+
+- A maintenance call refused without the `root` role (`UNKNOWN` "auth:
+  permission denied") or without an identity (`UNKNOWN` "auth: user name
+  is empty") raises `EtcdAuthFailed` with the code `UNKNOWN`; it used to
+  be `EtcdServerError`. The no-identity refusal carries the connect
+  hint, like its data-call twin.
+- A member being removed answers `UNKNOWN` "raft: stopped" while its
+  process shuts down; it now raises `EtcdUnavailable` instead of
+  `EtcdServerError`.
+- The async closing forms resolve to `None` instead of an empty tuple:
+  `await client.close()`, `await stream.aclose()` (watch and keep-alive
+  streams) and leaving `async with` now answer `None`, so an exception
+  raised inside `async with` propagates to the caller instead of being
+  suppressed.
+
 - TLS on both clients: an `https://` endpoint connects over TLS; the
   scheme of every endpoint decides its transport, so TLS arguments
   (`ca_cert`, `cert`, `key`, `server_name`) require `https://` addresses

@@ -47,6 +47,8 @@ def test_clients_expose_the_same_public_methods() -> None:
         "watch",
         "lease",
         "auth",
+        "cluster",
+        "maintenance",
     }
 
 
@@ -160,6 +162,43 @@ def test_streams_expose_their_protocol_dunders() -> None:
     } <= _members(etcd3_rpy.AsyncKeepAliveStream)
 
 
+CLUSTER_LEADS = {
+    "member_list": [],
+    "member_add": ["peer_urls"],
+    "member_remove": ["member_id"],
+    "member_update": ["member_id", "peer_urls"],
+    "member_promote": ["member_id"],
+}
+
+
+def test_cluster_subapis_expose_the_same_methods() -> None:
+    assert _public_names(etcd3_rpy.Cluster) == _public_names(etcd3_rpy.AsyncCluster)
+    assert _public_names(etcd3_rpy.Cluster) == set(CLUSTER_LEADS)
+
+
+MAINTENANCE_LEADS = {
+    "status": [],
+    "defragment": [],
+    "snapshot": [],
+    "hash_kv": ["revision"],
+    "alarms": [],
+    "disarm_alarm": [],
+    "move_leader": ["member_id"],
+}
+
+
+def test_maintenance_subapis_expose_the_same_methods() -> None:
+    assert _public_names(etcd3_rpy.Maintenance) == _public_names(etcd3_rpy.AsyncMaintenance)
+    assert _public_names(etcd3_rpy.Maintenance) == set(MAINTENANCE_LEADS)
+
+
+def test_snapshot_streams_differ_only_in_the_protocol() -> None:
+    # The chunk stream has no other public surface: dropping it cancels
+    # the download.
+    assert {"__iter__", "__next__"} <= _members(etcd3_rpy.SnapshotStream)
+    assert {"__aiter__", "__anext__"} <= _members(etcd3_rpy.AsyncSnapshotStream)
+
+
 def test_operations_have_the_same_arguments() -> None:
     for sync_cls, async_cls, op in (
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "put"),
@@ -169,6 +208,18 @@ def test_operations_have_the_same_arguments() -> None:
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "compact"),
         (etcd3_rpy.Kv, etcd3_rpy.AsyncKv, "txn"),
         (etcd3_rpy.Watch, etcd3_rpy.AsyncWatch, "watch"),
+        (etcd3_rpy.Cluster, etcd3_rpy.AsyncCluster, "member_list"),
+        (etcd3_rpy.Cluster, etcd3_rpy.AsyncCluster, "member_add"),
+        (etcd3_rpy.Cluster, etcd3_rpy.AsyncCluster, "member_remove"),
+        (etcd3_rpy.Cluster, etcd3_rpy.AsyncCluster, "member_update"),
+        (etcd3_rpy.Cluster, etcd3_rpy.AsyncCluster, "member_promote"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "status"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "defragment"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "snapshot"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "hash_kv"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "alarms"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "disarm_alarm"),
+        (etcd3_rpy.Maintenance, etcd3_rpy.AsyncMaintenance, "move_leader"),
     ):
         sync_params = list(inspect.signature(getattr(sync_cls, op)).parameters)
         async_params = list(inspect.signature(getattr(async_cls, op)).parameters)

@@ -42,6 +42,18 @@ impl<'py> pyo3::conversion::IntoPyObject<'py> for Bytes {
     }
 }
 
+/// etcd identifies members with positive unsigned 64-bit integers; any
+/// other integer is an argument error raised before a connection is made.
+/// The conversion failure of `u64::try_from` would surface as a bare
+/// `TypeError`, which says nothing about the range.
+pub(crate) fn member_id_of(value: i128) -> PyResult<u64> {
+    u64::try_from(value).map_err(|_| {
+        exceptions::map_core_error(etcd3_rpy_core::error::Error::InvalidArgument(
+            "member_id must be a positive identifier fitting the unsigned 64-bit range".to_string(),
+        ))
+    })
+}
+
 /// Turn a finished buffer check into an already-resolved asyncio future:
 /// the fast path of `__anext__` returns the event without crossing the
 /// bridge. Only call this with a non-pending result.

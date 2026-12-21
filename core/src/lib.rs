@@ -14,6 +14,7 @@ pub mod lease;
 pub mod model;
 pub mod process;
 mod range;
+pub mod snapshot;
 pub mod stream;
 pub mod tls;
 pub mod txn;
