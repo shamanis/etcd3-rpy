@@ -396,6 +396,112 @@ impl From<etcd_client::RoleGetResponse> for RoleGetResponse {
     }
 }
 
+/// One member of the etcd cluster. A member registered but not started
+/// yet carries an empty name and no client URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub id: u64,
+    pub name: String,
+    pub peer_urls: Vec<String>,
+    pub client_urls: Vec<String>,
+    pub is_learner: bool,
+}
+
+impl From<&etcd_client::Member> for Member {
+    fn from(member: &etcd_client::Member) -> Self {
+        Self {
+            id: member.id(),
+            name: member.name().to_string(),
+            peer_urls: member.peer_urls().to_vec(),
+            client_urls: member.client_urls().to_vec(),
+            is_learner: member.is_learner(),
+        }
+    }
+}
+
+/// The status of the member that answered: its version of etcd, the sizes
+/// of its database, the leader it sees and the alarms it reports. The
+/// `errors` carry etcd's own texts, one per active alarm, trailing space
+/// included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub header: ResponseHeader,
+    pub version: String,
+    pub db_size: i64,
+    pub db_size_in_use: i64,
+    pub leader: u64,
+    pub raft_index: u64,
+    pub raft_applied_index: u64,
+    pub raft_term: u64,
+    pub errors: Vec<String>,
+    pub is_learner: bool,
+}
+
+impl From<etcd_client::StatusResponse> for Status {
+    fn from(resp: etcd_client::StatusResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            version: resp.version().to_string(),
+            db_size: resp.db_size(),
+            db_size_in_use: resp.raft_used_db_size(),
+            leader: resp.leader(),
+            raft_index: resp.raft_index(),
+            raft_applied_index: resp.raft_applied_index(),
+            raft_term: resp.raft_term(),
+            errors: resp.errors().to_vec(),
+            is_learner: resp.is_learner(),
+        }
+    }
+}
+
+/// The hash of all keys up to a revision, as `hash_kv` returns it. Two
+/// members agree when both the `hash` and the `compact_revision` agree:
+/// a compaction changes the hash of the same revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashKVResponse {
+    pub header: ResponseHeader,
+    pub hash: u32,
+    pub compact_revision: i64,
+}
+
+impl From<etcd_client::HashKvResponse> for HashKVResponse {
+    fn from(resp: etcd_client::HashKvResponse) -> Self {
+        Self {
+            header: resp.header().map(ResponseHeader::from).unwrap_or_default(),
+            hash: resp.hash(),
+            compact_revision: resp.compact_version(),
+        }
+    }
+}
+
+/// An alarm of the cluster: the member it was raised on and the type, as
+/// the protocol names it — `NOSPACE`, `CORRUPT`, or the decimal string of
+/// a type this version of the library does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alarm {
+    pub member_id: u64,
+    pub alarm: String,
+}
+
+/// The name of an alarm type, for the model and its Python view: known
+/// types by name, anything else by its protocol number.
+pub fn alarm_type_name(alarm_type: etcd_client::AlarmType) -> String {
+    match alarm_type {
+        etcd_client::AlarmType::Nospace => "NOSPACE".to_string(),
+        etcd_client::AlarmType::Corrupt => "CORRUPT".to_string(),
+        other => (other as i32).to_string(),
+    }
+}
+
+impl From<&etcd_client::AlarmMember> for Alarm {
+    fn from(alarm: &etcd_client::AlarmMember) -> Self {
+        Self {
+            member_id: alarm.member_id(),
+            alarm: alarm_type_name(alarm.alarm()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

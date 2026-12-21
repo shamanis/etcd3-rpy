@@ -8,10 +8,12 @@
 mod auth;
 mod bridge;
 mod client;
+mod cluster;
 mod convert;
 mod exceptions;
 mod kv;
 mod lease;
+mod maintenance;
 mod runtime;
 #[cfg(debug_assertions)]
 mod test_hooks;
@@ -41,8 +43,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     auth::register(m)?;
     client::register(m)?;
+    cluster::register(m)?;
     kv::register(m)?;
     lease::register(m)?;
+    maintenance::register(m)?;
     txn::register(m)?;
     watch::register(m)?;
     #[cfg(debug_assertions)]

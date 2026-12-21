@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use etcd3_rpy_core::client::Client as CoreClient;
+use etcd3_rpy_core::error::Error as CoreError;
 use etcd3_rpy_core::stream::{
     KeepAliveNext as CoreKeepAliveNext, KeepAliveStream as CoreKeepAliveStream,
 };
@@ -262,7 +263,10 @@ impl AsyncKeepAliveStream {
         let inner = self.inner.clone();
         future_into_py(py, async move {
             inner.close().await;
-            Ok(())
+            // A bare `()` crosses the bridge as an empty tuple — truthy,
+            // which `async with` reads as "suppress the exception"; the
+            // method promises `None`.
+            Ok::<Option<()>, CoreError>(None)
         })
     }
 
@@ -325,7 +329,10 @@ impl AsyncKeepAliveStream {
         let inner = self.inner.clone();
         future_into_py(py, async move {
             inner.close().await;
-            Ok(())
+            // A bare `()` crosses the bridge as an empty tuple — truthy,
+            // which `async with` reads as "suppress the exception"; the
+            // method promises `None`.
+            Ok::<Option<()>, CoreError>(None)
         })
     }
 }

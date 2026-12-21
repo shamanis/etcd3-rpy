@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use etcd3_rpy_core::client::Client as CoreClient;
+use etcd3_rpy_core::error::Error as CoreError;
 use etcd3_rpy_core::tls::{self, TlsArguments};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
@@ -15,8 +16,10 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::auth::{AsyncAuth, Auth};
 use crate::bridge::future_into_py;
+use crate::cluster::{AsyncCluster, Cluster};
 use crate::kv::{AsyncKv, Kv};
 use crate::lease::{AsyncLease, Lease};
+use crate::maintenance::{AsyncMaintenance, Maintenance};
 use crate::runtime::block_on_detached;
 use crate::watch::{AsyncWatch, Watch};
 use etcd3_rpy_core::auth::Credentials;
@@ -125,7 +128,10 @@ impl AsyncClient {
         let client = self.core.clone();
         future_into_py(py, async move {
             client.close();
-            Ok(())
+            // A bare `()` crosses the bridge as an empty tuple — truthy,
+            // which `async with` reads as "suppress the exception"; the
+            // method promises `None`.
+            Ok::<Option<()>, CoreError>(None)
         })
     }
 
@@ -133,6 +139,19 @@ impl AsyncClient {
     #[getter]
     fn kv(&self) -> AsyncKv {
         AsyncKv::new(self.core.clone())
+    }
+
+    /// Cluster operations: the members and the membership changes.
+    #[getter]
+    fn cluster(&self) -> AsyncCluster {
+        AsyncCluster::new(self.core.clone())
+    }
+
+    /// Maintenance operations: status, defragmentation, snapshot, hash,
+    /// alarms, leadership.
+    #[getter]
+    fn maintenance(&self) -> AsyncMaintenance {
+        AsyncMaintenance::new(self.core.clone())
     }
 
     /// Watch operations.
@@ -182,7 +201,10 @@ impl AsyncClient {
         let client = self.core.clone();
         future_into_py(py, async move {
             client.close();
-            Ok(())
+            // A bare `()` crosses the bridge as an empty tuple — truthy,
+            // which `async with` reads as "suppress the exception"; the
+            // method promises `None`.
+            Ok::<Option<()>, CoreError>(None)
         })
     }
 
@@ -275,6 +297,19 @@ impl Client {
     #[getter]
     fn kv(&self) -> Kv {
         Kv::new(self.core.clone())
+    }
+
+    /// Cluster operations: the members and the membership changes.
+    #[getter]
+    fn cluster(&self) -> Cluster {
+        Cluster::new(self.core.clone())
+    }
+
+    /// Maintenance operations: status, defragmentation, snapshot, hash,
+    /// alarms, leadership.
+    #[getter]
+    fn maintenance(&self) -> Maintenance {
+        Maintenance::new(self.core.clone())
     }
 
     /// Watch operations.

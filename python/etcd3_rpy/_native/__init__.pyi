@@ -5,21 +5,27 @@ import builtins
 import os
 import typing
 __all__ = [
+    "Alarm",
     "AsyncAuth",
     "AsyncClient",
+    "AsyncCluster",
     "AsyncKeepAliveStream",
     "AsyncKv",
     "AsyncLease",
+    "AsyncMaintenance",
+    "AsyncSnapshotStream",
     "AsyncWatch",
     "AsyncWatchStream",
     "Auth",
     "AuthResponse",
     "Client",
+    "Cluster",
     "CompactionResponse",
     "Compare",
     "DeleteResponse",
     "Event",
     "GetResponse",
+    "HashKVResponse",
     "KeepAliveStream",
     "KeyValue",
     "Kv",
@@ -28,10 +34,14 @@ __all__ = [
     "LeaseKeepAliveResponse",
     "LeaseRevokeResponse",
     "LeaseTimeToLiveResponse",
+    "Maintenance",
+    "Member",
     "Permission",
     "PutResponse",
     "ResponseHeader",
     "RoleGetResponse",
+    "SnapshotStream",
+    "Status",
     "TxnOp",
     "TxnResponse",
     "UserGetResponse",
@@ -41,6 +51,20 @@ __all__ = [
     "prefix_range_end",
     "version",
 ]
+
+@typing.final
+class Alarm:
+    r"""
+    An alarm of the cluster: the member it was raised on and the type, as
+    the protocol names it — `NOSPACE`, `CORRUPT`, or the decimal string of
+    a type this version of the library does not know.
+    """
+    @property
+    def member_id(self) -> builtins.int: ...
+    @property
+    def alarm(self) -> builtins.str: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class AsyncAuth:
@@ -121,6 +145,17 @@ class AsyncClient:
         Key-value operations.
         """
     @property
+    def cluster(self) -> AsyncCluster:
+        r"""
+        Cluster operations: the members and the membership changes.
+        """
+    @property
+    def maintenance(self) -> AsyncMaintenance:
+        r"""
+        Maintenance operations: status, defragmentation, snapshot, hash,
+        alarms, leadership.
+        """
+    @property
     def watch(self) -> AsyncWatch:
         r"""
         Watch operations.
@@ -169,6 +204,43 @@ class AsyncClient:
         Leaving the context closes the client.
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class AsyncCluster:
+    r"""
+    Cluster operations of the async client.
+    """
+    def member_list(self) -> typing.Awaitable[list[Member]]:
+        r"""
+        The members of the cluster as the answering member knows them: a
+        member registered but not started yet has an empty name and no
+        client URLs.
+        """
+    def member_add(self, peer_urls: typing.Sequence[builtins.str], *, learner: builtins.bool = False) -> typing.Awaitable[Member]:
+        r"""
+        Register a new member with the given peer URLs and return it: an
+        identifier assigned by etcd, an empty name and no client URLs —
+        start its etcd process against those URLs afterwards. With
+        `learner` the member joins without a vote, outside the quorum; a
+        learner must be promoted once it has caught up with the leader.
+        """
+    def member_remove(self, member_id: builtins.int) -> typing.Awaitable[list[Member]]:
+        r"""
+        Remove a member; its process exits on its own. Returns the members
+        that remain. A change that would leave the cluster without a
+        quorum is refused with `EtcdUnavailable`.
+        """
+    def member_update(self, member_id: builtins.int, peer_urls: typing.Sequence[builtins.str]) -> typing.Awaitable[list[Member]]:
+        r"""
+        Replace the peer URLs of a member, which keeps running; restart
+        its process with the new URLs to serve them. Returns the members
+        after the change.
+        """
+    def member_promote(self, member_id: builtins.int) -> typing.Awaitable[list[Member]]:
+        r"""
+        Turn a learner that has started and caught up with the leader into
+        a voting member; returns the members after the change.
+        """
 
 @typing.final
 class AsyncKeepAliveStream:
@@ -278,6 +350,68 @@ class AsyncLease:
         the TTL — without touching Python. Closing the stream (or dropping
         the last reference) stops the renewal; a lost lease ends the stream
         with `EtcdLeaseExpired`, a lost connection with `EtcdUnavailable`.
+        """
+
+@typing.final
+class AsyncMaintenance:
+    r"""
+    Maintenance operations of the async client.
+    """
+    def status(self, *, endpoint: typing.Optional[builtins.str] = None) -> typing.Awaitable[Status]:
+        r"""
+        The status of the member that answered. Without `endpoint` it is
+        one of the `connect` addresses, chosen by the connection; with it —
+        that exact member, spelled as one of the addresses given to
+        `connect`.
+        """
+    def defragment(self, *, endpoint: typing.Optional[builtins.str] = None) -> typing.Awaitable[None]:
+        r"""
+        Rebuild the database of the addressed member, returning the freed
+        space to the disk. The member serves no requests while the
+        operation runs: calls to it finish once it is over.
+        """
+    def snapshot(self, *, endpoint: typing.Optional[builtins.str] = None) -> typing.Awaitable[AsyncSnapshotStream]:
+        r"""
+        The snapshot of the addressed member's database as a stream of
+        chunks; written one after another they form the database file the
+        etcd tools accept.
+        """
+    def hash_kv(self, revision: builtins.int, *, endpoint: typing.Optional[builtins.str] = None) -> typing.Awaitable[HashKVResponse]:
+        r"""
+        The hash of all keys up to `revision` inclusive, as the addressed
+        member computes it, with the compaction boundary of the moment.
+        """
+    def alarms(self) -> typing.Awaitable[list[Alarm]]:
+        r"""
+        The active alarms of the cluster.
+        """
+    def disarm_alarm(self, *, alarm: typing.Optional[Alarm] = None) -> typing.Awaitable[list[Alarm]]:
+        r"""
+        Disarm `alarm` — the exact member and type pair etcd raised — or,
+        without one, every active alarm one by one; returns the alarms
+        etcd reported as disarmed. Disarming does not free any space:
+        while the database is over its quota the next write raises
+        `NOSPACE` again.
+        """
+    def move_leader(self, member_id: builtins.int) -> typing.Awaitable[None]:
+        r"""
+        Ask the leader to hand the leadership to `member_id`. etcd accepts
+        the request only on its leader, so the leader among the `connect`
+        addresses is found first.
+        """
+
+@typing.final
+class AsyncSnapshotStream:
+    r"""
+    The snapshot stream of the async client: one `__anext__` is one chunk
+    of the database file, the last one carries its SHA-256. Dropping the
+    stream cancels the download.
+    """
+    def __aiter__(self) -> AsyncSnapshotStream: ...
+    def __anext__(self) -> typing.Awaitable[builtins.bytes]:
+        r"""
+        The next chunk of the snapshot; a cut or a refusal surfaces from
+        the iteration, and the stream ends with it.
         """
 
 @typing.final
@@ -414,6 +548,17 @@ class Client:
         Key-value operations.
         """
     @property
+    def cluster(self) -> Cluster:
+        r"""
+        Cluster operations: the members and the membership changes.
+        """
+    @property
+    def maintenance(self) -> Maintenance:
+        r"""
+        Maintenance operations: status, defragmentation, snapshot, hash,
+        alarms, leadership.
+        """
+    @property
     def watch(self) -> Watch:
         r"""
         Watch operations.
@@ -461,6 +606,35 @@ class Client:
         Leaving the context closes the client.
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Cluster:
+    r"""
+    Cluster operations of the synchronous client: the same methods as
+    [`AsyncCluster`], without `await`.
+    """
+    def member_list(self) -> builtins.list[Member]:
+        r"""
+        The members of the cluster as the answering member knows them.
+        """
+    def member_add(self, peer_urls: typing.Sequence[builtins.str], *, learner: builtins.bool = False) -> Member:
+        r"""
+        Register a new member with the given peer URLs and return it.
+        """
+    def member_remove(self, member_id: builtins.int) -> builtins.list[Member]:
+        r"""
+        Remove a member; returns the members that remain.
+        """
+    def member_update(self, member_id: builtins.int, peer_urls: typing.Sequence[builtins.str]) -> builtins.list[Member]:
+        r"""
+        Replace the peer URLs of a member; returns the members after the
+        change.
+        """
+    def member_promote(self, member_id: builtins.int) -> builtins.list[Member]:
+        r"""
+        Turn a learner into a voting member; returns the members after the
+        change.
+        """
 
 @typing.final
 class CompactionResponse:
@@ -577,6 +751,32 @@ class GetResponse:
         Keys remain in the range beyond the returned page.
         """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class HashKVResponse:
+    r"""
+    The hash of all keys up to a revision, as `hash_kv` returns it. Two
+    members agree when both the hash and the compaction boundary agree.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    @property
+    def hash(self) -> builtins.int:
+        r"""
+        The hash of the keys up to the requested revision.
+        """
+    @property
+    def compact_revision(self) -> builtins.int:
+        r"""
+        The compaction boundary of the moment: `-1` before any compaction.
+        """
+    def __eq__(self, other: typing.Any) -> builtins.bool:
+        r"""
+        Equal answers agree on the hash and the compaction boundary — the
+        two fields the spec compares members by. The headers are not part
+        of the agreement: they name whichever member answered.
+        """
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
@@ -763,6 +963,65 @@ class LeaseTimeToLiveResponse:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class Maintenance:
+    r"""
+    Maintenance operations of the synchronous client: the same methods as
+    [`AsyncMaintenance`], without `await`; the snapshot is an ordinary
+    iterator.
+    """
+    def status(self, *, endpoint: typing.Optional[builtins.str] = None) -> Status:
+        r"""
+        The status of the member that answered.
+        """
+    def defragment(self, *, endpoint: typing.Optional[builtins.str] = None) -> None:
+        r"""
+        Rebuild the database of the addressed member.
+        """
+    def snapshot(self, *, endpoint: typing.Optional[builtins.str] = None) -> SnapshotStream:
+        r"""
+        The snapshot of the addressed member's database as an iterator of
+        chunks.
+        """
+    def hash_kv(self, revision: builtins.int, *, endpoint: typing.Optional[builtins.str] = None) -> HashKVResponse:
+        r"""
+        The hash of all keys up to `revision` inclusive.
+        """
+    def alarms(self) -> builtins.list[Alarm]:
+        r"""
+        The active alarms of the cluster.
+        """
+    def disarm_alarm(self, *, alarm: typing.Optional[Alarm] = None) -> builtins.list[Alarm]:
+        r"""
+        Disarm `alarm`, or every active alarm one by one without one;
+        returns the alarms etcd reported as disarmed.
+        """
+    def move_leader(self, member_id: builtins.int) -> None:
+        r"""
+        Ask the leader to hand the leadership to `member_id`.
+        """
+
+@typing.final
+class Member:
+    r"""
+    One member of the etcd cluster: an identifier assigned by etcd, the
+    name, the peer URLs of the raft channel, the client URLs and the
+    learner flag. A member registered but not started yet has an empty
+    name and no client URLs.
+    """
+    @property
+    def id(self) -> builtins.int: ...
+    @property
+    def name(self) -> builtins.str: ...
+    @property
+    def peer_urls(self) -> builtins.list[builtins.str]: ...
+    @property
+    def client_urls(self) -> builtins.list[builtins.str]: ...
+    @property
+    def is_learner(self) -> builtins.bool: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class Permission:
     r"""
     One stored permission of a role: exactly what etcd keeps — the type,
@@ -830,6 +1089,68 @@ class RoleGetResponse:
         """
     @property
     def header(self) -> ResponseHeader: ...
+    def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class SnapshotStream:
+    r"""
+    The snapshot stream of the synchronous client: an ordinary iterator of
+    `bytes` chunks.
+    """
+    def __iter__(self) -> SnapshotStream: ...
+    def __next__(self) -> bytes:
+        r"""
+        The next chunk of the snapshot; `StopIteration` at the end, the
+        same errors as the async stream otherwise.
+        """
+
+@typing.final
+class Status:
+    r"""
+    The status of the member that answered: its version of etcd, the
+    sizes of its database, the leader it sees, the raft progress and the
+    active alarms as etcd's own texts.
+    """
+    @property
+    def header(self) -> ResponseHeader: ...
+    @property
+    def version(self) -> builtins.str:
+        r"""
+        The etcd version of the member.
+        """
+    @property
+    def db_size(self) -> builtins.int:
+        r"""
+        The size of the database file in bytes.
+        """
+    @property
+    def db_size_in_use(self) -> builtins.int:
+        r"""
+        The size the database actually uses: the difference `defragment`
+        returns to the disk.
+        """
+    @property
+    def leader(self) -> builtins.int:
+        r"""
+        The identifier of the member this member sees as the leader.
+        """
+    @property
+    def raft_index(self) -> builtins.int: ...
+    @property
+    def raft_applied_index(self) -> builtins.int: ...
+    @property
+    def raft_term(self) -> builtins.int: ...
+    @property
+    def errors(self) -> builtins.list[builtins.str]:
+        r"""
+        The active alarms as etcd's own texts, one per alarm.
+        """
+    @property
+    def is_learner(self) -> builtins.bool:
+        r"""
+        Whether the member is a learner — outside the quorum, no vote.
+        """
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 

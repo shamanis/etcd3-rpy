@@ -12,6 +12,7 @@
 //! stops being accepted. Closing drops the underlying client; operations
 //! in flight finish on their clones.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,7 +20,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use etcd_client;
+use etcd_client::AlarmAction;
+use etcd_client::AlarmOptions;
+use etcd_client::AlarmType;
 use etcd_client::Client as CrateClient;
+use etcd_client::MemberAddOptions;
 
 use std::time::Duration;
 
@@ -31,9 +36,9 @@ use crate::lease::{
     validate_ttl,
 };
 use crate::model::{
-    AuthResponse, CompactionResponse, DeleteResponse, GetResponse, KeyValue, LeaseGrantResponse,
-    LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse, PutResponse,
-    RoleGetResponse, TxnResponse, UserGetResponse,
+    Alarm, AuthResponse, CompactionResponse, DeleteResponse, GetResponse, HashKVResponse, KeyValue,
+    LeaseGrantResponse, LeaseKeepAliveResponse, LeaseRevokeResponse, LeaseTimeToLiveResponse,
+    Member, PutResponse, RoleGetResponse, Status, TxnResponse, UserGetResponse,
 };
 use crate::process::ProcessGuard;
 use crate::range::validate_range;
@@ -66,9 +71,62 @@ pub(crate) struct ClientState {
     /// Bumped after every successful refresh; a waiter whose call began
     /// before a refresh skips its own — the token is already fresh.
     refresh_generation: AtomicU64,
+    /// The addresses the connection was built from, as the caller passed
+    /// them: per-member operations spell `endpoint` exactly this way.
+    endpoints: Vec<String>,
+    /// The connect options of the connection: a client pinned to one
+    /// endpoint connects with the same credentials and TLS.
+    connect_options: Option<etcd_client::ConnectOptions>,
+    /// Crate clients pinned to a single endpoint each, created lazily on
+    /// the first operation addressed there. A short lock: the connect
+    /// await happens outside it, and a rare race keeps one client via
+    /// `or_insert` and drops the other — dropping closes a channel.
+    pinned: Mutex<HashMap<String, CrateClient>>,
 }
 
 impl ClientState {
+    /// A cheap clone of the shared client; [`Error::ClientClosed`] when
+    /// the underlying client is already gone.
+    pub(crate) fn shared_client(&self) -> Result<CrateClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard.as_ref().map(Clone::clone).ok_or(Error::ClientClosed)
+    }
+
+    /// The crate client an operation goes through: the shared one without
+    /// an endpoint, the shared one when the connection has a single
+    /// address equal to `endpoint`, or a client pinned to that address.
+    /// An address outside the `connect` list is an
+    /// [`Error::InvalidArgument`] before any network touch.
+    pub(crate) async fn client_for(&self, endpoint: Option<&str>) -> Result<CrateClient, Error> {
+        let Some(endpoint) = endpoint else {
+            return self.shared_client();
+        };
+        // A single-address connection is that address; the check reads
+        // the slot under the lock and `shared_client` takes it again, so
+        // the guard must go first — the mutex is not reentrant.
+        let spelled_alone = {
+            let guard = self.inner.lock().unwrap();
+            guard.is_some() && self.endpoints.len() == 1 && self.endpoints[0] == endpoint
+        };
+        if spelled_alone {
+            return self.shared_client();
+        }
+        if !self.endpoints.iter().any(|known| known == endpoint) {
+            return Err(Error::InvalidArgument(format!(
+                "`endpoint` must be one of the addresses passed to `connect`: {endpoint:?} is not"
+            )));
+        }
+        if let Some(client) = self.pinned.lock().unwrap().get(endpoint) {
+            return Ok(client.clone());
+        }
+        // The crate's connect only builds the channel and is lazy: the
+        // wire is touched by the operation itself. Each pinned client
+        // carries the credentials and refreshes its own token.
+        let client =
+            CrateClient::connect(vec![endpoint.to_string()], self.connect_options.clone()).await?;
+        let mut pinned = self.pinned.lock().unwrap();
+        Ok(pinned.entry(endpoint.to_string()).or_insert(client).clone())
+    }
     /// A cheap clone of the KV sub-client; [`Error::ClientClosed`] when
     /// the underlying client is already gone.
     pub(crate) fn kv_client(&self) -> Result<etcd_client::KvClient, Error> {
@@ -104,6 +162,20 @@ impl ClientState {
             .as_ref()
             .map(|c| c.auth_client())
             .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the cluster sub-client.
+    pub(crate) fn cluster_client(&self) -> Result<etcd_client::ClusterClient, Error> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|c| c.cluster_client())
+            .ok_or(Error::ClientClosed)
+    }
+
+    /// A cheap clone of the maintenance sub-client of the shared client.
+    pub(crate) fn maintenance_client(&self) -> Result<etcd_client::MaintenanceClient, Error> {
+        Ok(self.shared_client()?.maintenance_client())
     }
 
     /// The client of the state has a slot and credentials on file — the
@@ -221,13 +293,19 @@ impl Client {
             let tls_options = crate::tls::TlsArguments::default().build_options()?;
             options = Some(etcd_client::ConnectOptions::new().with_tls(tls_options));
         }
-        let inner = CrateClient::connect(endpoints.to_vec(), options).await?;
+        let inner = CrateClient::connect(endpoints.to_vec(), options.clone()).await?;
         Ok(Self {
             state: Arc::new(ClientState {
                 inner: Mutex::new(Some(inner)),
                 credentials,
                 refresh_lock: tokio::sync::Mutex::new(()),
                 refresh_generation: AtomicU64::new(0),
+                endpoints: endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.to_string())
+                    .collect(),
+                connect_options: options,
+                pinned: Mutex::new(HashMap::new()),
             }),
             guard: ProcessGuard::new(),
             closed: AtomicBool::new(false),
@@ -995,6 +1073,362 @@ impl Client {
         Ok(AuthResponse::from(response))
     }
 
+    /// The members of the cluster as the answering member knows them. A
+    /// registered member that never started carries an empty name and no
+    /// client URLs.
+    pub async fn member_list(&self) -> Result<Vec<Member>, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut cluster = self.state.cluster_client()?;
+                    cluster.member_list().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.members().iter().map(Member::from).collect())
+    }
+
+    /// Register a new member with the given peer URLs and return it: an
+    /// identifier assigned by etcd, an empty name and no client URLs —
+    /// its etcd process is started by the caller against those URLs. With
+    /// `learner` the member joins without a vote, outside the quorum, and
+    /// must be promoted once it has caught up. etcd rejects a peer URL
+    /// another member already uses (`FAILED_PRECONDITION`), a second
+    /// learner, and malformed URLs (`INVALID_ARGUMENT`); with one member
+    /// down the change is refused as an unhealthy cluster.
+    pub async fn member_add(&self, peer_urls: &[String], learner: bool) -> Result<Member, Error> {
+        self.check_usable()?;
+        if peer_urls.is_empty() {
+            return Err(Error::InvalidArgument(
+                "at least one peer URL is required".to_string(),
+            ));
+        }
+        let options = learner.then(|| MemberAddOptions::new().with_is_learner());
+        let response = self
+            .state
+            .with_token_retry(|| {
+                let options = options.clone();
+                Box::pin(async move {
+                    let mut cluster = self.state.cluster_client()?;
+                    cluster
+                        .member_add(peer_urls.to_vec(), options)
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        response
+            .member()
+            .map(Member::from)
+            .ok_or_else(|| Error::Internal("etcd returned no added member".to_string()))
+    }
+
+    /// Remove a member; etcd completes the removal, and the member's
+    /// process exits on its own. Returns the members that remain. A
+    /// change that would leave the cluster without a quorum is refused.
+    pub async fn member_remove(&self, member_id: u64) -> Result<Vec<Member>, Error> {
+        self.check_usable()?;
+        validate_member_id(member_id)?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut cluster = self.state.cluster_client()?;
+                    cluster.member_remove(member_id).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.members().iter().map(Member::from).collect())
+    }
+
+    /// Replace the peer URLs of a member, which keeps running; to serve
+    /// the new URLs its process is restarted by the caller. Returns the
+    /// members after the change. An unknown identifier is
+    /// [`Error::RequestRejected`] with `NOT_FOUND`.
+    pub async fn member_update(
+        &self,
+        member_id: u64,
+        peer_urls: &[String],
+    ) -> Result<Vec<Member>, Error> {
+        self.check_usable()?;
+        validate_member_id(member_id)?;
+        if peer_urls.is_empty() {
+            return Err(Error::InvalidArgument(
+                "at least one peer URL is required".to_string(),
+            ));
+        }
+        let urls = peer_urls.to_vec();
+        let response = self
+            .state
+            .with_token_retry(|| {
+                let urls = urls.clone();
+                Box::pin(async move {
+                    let mut cluster = self.state.cluster_client()?;
+                    cluster
+                        .member_update(member_id, urls)
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.members().iter().map(Member::from).collect())
+    }
+
+    /// Turn a learner that has started and caught up with the leader into
+    /// a voting member; returns the members after the change. etcd
+    /// refuses a learner that is not in sync and a member that already
+    /// votes (`FAILED_PRECONDITION`).
+    pub async fn member_promote(&self, member_id: u64) -> Result<Vec<Member>, Error> {
+        self.check_usable()?;
+        validate_member_id(member_id)?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut cluster = self.state.cluster_client()?;
+                    cluster.member_promote(member_id).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.members().iter().map(Member::from).collect())
+    }
+
+    /// The status of the member that answered the call. Without
+    /// `endpoint` it is one of the `connect` addresses, chosen by the
+    /// connection; with `endpoint` — that exact member. Every active
+    /// alarm appears in `errors` with etcd's own text.
+    pub async fn status(&self, endpoint: Option<&str>) -> Result<Status, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                let endpoint = endpoint.map(str::to_string);
+                Box::pin(async move {
+                    let mut maintenance = self
+                        .state
+                        .client_for(endpoint.as_deref())
+                        .await?
+                        .maintenance_client();
+                    maintenance.status().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(Status::from(response))
+    }
+
+    /// Rebuild the database of the member that answered the call,
+    /// returning the freed space to the disk; returns `None`. The member
+    /// serves no requests while the operation runs: calls to it finish
+    /// once it is over, not with an error. A learner is refused with
+    /// [`Error::Unavailable`].
+    pub async fn defragment(&self, endpoint: Option<&str>) -> Result<(), Error> {
+        self.check_usable()?;
+        self.state
+            .with_token_retry(|| {
+                let endpoint = endpoint.map(str::to_string);
+                Box::pin(async move {
+                    let mut maintenance = self
+                        .state
+                        .client_for(endpoint.as_deref())
+                        .await?
+                        .maintenance_client();
+                    maintenance.defragment().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The hash of all keys up to `revision` inclusive, as the member
+    /// `endpoint` names, with the compaction boundary of the moment. A
+    /// revision below one is an [`Error::InvalidArgument`]; etcd refuses
+    /// a compacted or a future revision with `OUT_OF_RANGE`.
+    pub async fn hash_kv(
+        &self,
+        revision: i64,
+        endpoint: Option<&str>,
+    ) -> Result<HashKVResponse, Error> {
+        self.check_usable()?;
+        if revision < 1 {
+            return Err(Error::InvalidArgument(
+                "revision must be one or greater".to_string(),
+            ));
+        }
+        let response = self
+            .state
+            .with_token_retry(|| {
+                let endpoint = endpoint.map(str::to_string);
+                Box::pin(async move {
+                    let mut maintenance = self
+                        .state
+                        .client_for(endpoint.as_deref())
+                        .await?
+                        .maintenance_client();
+                    maintenance.hash_kv(revision).await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(HashKVResponse::from(response))
+    }
+
+    /// The active alarms of the cluster. etcd ignores a member filter on
+    /// this read, so there is none to pass.
+    pub async fn alarms(&self) -> Result<Vec<Alarm>, Error> {
+        self.check_usable()?;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async {
+                    let mut maintenance = self.state.maintenance_client()?;
+                    maintenance
+                        .alarm(AlarmAction::Get, AlarmType::None, None)
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.alarms().iter().map(Alarm::from).collect())
+    }
+
+    /// Disarm `alarm` — the exact member and type pair etcd raised — or,
+    /// without one, every active alarm one by one: etcd silently ignores
+    /// a request for "all members, all types". Returns the alarms etcd
+    /// reported as disarmed. Disarming does not free any space: while the
+    /// database is over its quota the next write raises `NOSPACE` again.
+    pub async fn disarm_alarm(&self, alarm: Option<&Alarm>) -> Result<Vec<Alarm>, Error> {
+        self.check_usable()?;
+        match alarm {
+            Some(alarm) => self.disarm_one(alarm).await,
+            None => {
+                let mut disarmed = Vec::new();
+                for alarm in self.alarms().await? {
+                    disarmed.extend(self.disarm_one(&alarm).await?);
+                }
+                Ok(disarmed)
+            }
+        }
+    }
+
+    /// Disarm one alarm; etcd answers with the alarms it actually
+    /// removed — an already-gone alarm comes back as an empty answer.
+    async fn disarm_one(&self, alarm: &Alarm) -> Result<Vec<Alarm>, Error> {
+        let alarm_type = match alarm.alarm.as_str() {
+            "NOSPACE" => AlarmType::Nospace,
+            "CORRUPT" => AlarmType::Corrupt,
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "alarm type {other:?} is not known to this version of the library"
+                )));
+            }
+        };
+        let member_id = alarm.member_id;
+        let response = self
+            .state
+            .with_token_retry(|| {
+                Box::pin(async move {
+                    let mut options = AlarmOptions::new();
+                    options.with_member(member_id);
+                    let mut maintenance = self.state.maintenance_client()?;
+                    maintenance
+                        .alarm(AlarmAction::Deactivate, alarm_type, Some(options))
+                        .await
+                        .map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(response.alarms().iter().map(Alarm::from).collect())
+    }
+
+    /// Ask the leader to hand the leadership to `member_id`; returns
+    /// `None`. etcd accepts the request only on its leader, so the leader
+    /// among the `connect` addresses is found first: each is asked for
+    /// its status, an unreachable one is skipped. When no reachable
+    /// address reports a leader, the error is [`Error::InvalidArgument`]
+    /// if at least one answered and the last network error otherwise.
+    pub async fn move_leader(&self, member_id: u64) -> Result<(), Error> {
+        self.check_usable()?;
+        validate_member_id(member_id)?;
+        // Right after a leader change the statuses still name the old
+        // leader — the election takes up to the election timeout (one
+        // second by default) and a heartbeat of quorum health besides;
+        // the search repeats for about three seconds before concluding
+        // the leader lives elsewhere.
+        for attempt in 0..7 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let mut last_error: Option<Error> = None;
+            let mut saw_status = false;
+            for endpoint in self.state.endpoints.clone() {
+                match self.status(Some(&endpoint)).await {
+                    Ok(status) if status.header.member_id == status.leader => {
+                        return self
+                            .state
+                            .with_token_retry(|| {
+                                let endpoint = endpoint.clone();
+                                Box::pin(async move {
+                                    let mut maintenance = self
+                                        .state
+                                        .client_for(Some(&endpoint))
+                                        .await?
+                                        .maintenance_client();
+                                    maintenance
+                                        .move_leader(member_id)
+                                        .await
+                                        .map_err(Error::from)
+                                })
+                            })
+                            .await
+                            .map(|_| ());
+                    }
+                    Ok(_) => saw_status = true,
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            match (saw_status, last_error) {
+                (true, _) => continue,
+                (false, Some(error)) => return Err(error),
+                (false, None) => {
+                    return Err(Error::InvalidArgument(
+                        "`connect` has no addresses to look for the leader at".to_string(),
+                    ));
+                }
+            }
+        }
+        Err(Error::InvalidArgument(
+            "the leader is not among the addresses passed to `connect`".to_string(),
+        ))
+    }
+
+    /// The snapshot of the database of the member that answered the call,
+    /// as a stream of chunks: up to 32 KiB each, with the SHA-256 of
+    /// everything before them as the last, 32-byte one. Written one after
+    /// another, the chunks form the database file the etcd tools accept.
+    /// Dropping the stream cancels the download.
+    pub async fn snapshot(
+        &self,
+        endpoint: Option<&str>,
+    ) -> Result<crate::snapshot::SnapshotStream, Error> {
+        self.check_usable()?;
+        let streaming = self
+            .state
+            .with_token_retry(|| {
+                let endpoint = endpoint.map(str::to_string);
+                Box::pin(async move {
+                    let mut maintenance = self
+                        .state
+                        .client_for(endpoint.as_deref())
+                        .await?
+                        .maintenance_client();
+                    maintenance.snapshot().await.map_err(Error::from)
+                })
+            })
+            .await?;
+        Ok(crate::snapshot::SnapshotStream::new(streaming))
+    }
+
     /// Close the client. Later operations return [`Error::ClientClosed`].
     ///
     /// The connection is closed by dropping the underlying client; calls
@@ -1004,6 +1438,7 @@ impl Client {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.state.inner.lock().unwrap().take();
+        self.state.pinned.lock().unwrap().clear();
     }
 
     /// The checks every operation runs before touching the connection.
@@ -1014,6 +1449,18 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// A cluster member is identified by a positive identifier etcd assigned;
+/// zero and saturated values never are one. `u64::MAX` passes here and
+/// fails at etcd as `NOT_FOUND`.
+fn validate_member_id(member_id: u64) -> Result<(), Error> {
+    if member_id == 0 {
+        return Err(Error::InvalidArgument(
+            "member_id must be a positive identifier".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Open the crate's keep-alive exchange for the lease: the crate sends the
@@ -1083,10 +1530,50 @@ mod tests {
                 credentials: None,
                 refresh_lock: tokio::sync::Mutex::new(()),
                 refresh_generation: std::sync::atomic::AtomicU64::new(0),
+                endpoints: Vec::new(),
+                connect_options: None,
+                pinned: Mutex::new(std::collections::HashMap::new()),
             }),
             guard,
             closed: AtomicBool::new(closed),
         }
+    }
+
+    /// A client state built by hand for endpoint selection tests: no
+    /// shared connection, but a known endpoint list. The tests here stop
+    /// before the wire: a pinned client would be a real crate connection.
+    fn manual_state(endpoints: &[&str]) -> Arc<super::ClientState> {
+        Arc::new(super::ClientState {
+            inner: Mutex::new(None),
+            credentials: None,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_generation: std::sync::atomic::AtomicU64::new(0),
+            endpoints: endpoints
+                .iter()
+                .map(|endpoint| endpoint.to_string())
+                .collect(),
+            connect_options: None,
+            pinned: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn endpoint_selection_is_checked_before_the_wire() {
+        let state = manual_state(&["http://a:2379", "http://b:2379"]);
+        // A foreign address is refused without any network touch: the
+        // spell check runs before the pinned client would be created.
+        let foreign =
+            expect_err(async { state.client_for(Some("http://c:2379")).await.map(|_| ()) }).await;
+        assert!(
+            matches!(foreign, Error::InvalidArgument(_)),
+            "got {foreign:?}"
+        );
+        assert!(state.pinned.lock().unwrap().is_empty());
+        // Without an endpoint every operation uses the shared client;
+        // nothing is pinned.
+        let shared = expect_err(async { state.client_for(None).await.map(|_| ()) }).await;
+        assert!(matches!(shared, Error::ClientClosed), "got {shared:?}");
+        assert!(state.pinned.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1165,6 +1652,82 @@ mod tests {
     async fn empty_endpoints_are_invalid_arguments() {
         let err = expect_err(Client::connect(&[], None, None)).await;
         assert!(matches!(err, Error::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn cluster_arguments_are_checked_before_any_connection() {
+        // A hand-built client without a connection: any early rejection
+        // proves the check ran before the wire.
+        let client = manual_client(ProcessGuard::new(), false);
+        let empty_add = expect_err(client.member_add(&[], false)).await;
+        assert!(
+            matches!(empty_add, Error::InvalidArgument(_)),
+            "got {empty_add:?}"
+        );
+        let empty_update = expect_err(client.member_update(1, &[])).await;
+        assert!(
+            matches!(empty_update, Error::InvalidArgument(_)),
+            "got {empty_update:?}"
+        );
+        for err in [
+            expect_err(client.member_remove(0)).await,
+            expect_err(client.member_update(0, &["http://m:2380".to_string()])).await,
+            expect_err(client.member_promote(0)).await,
+        ] {
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+        // A saturated identifier passes the argument check and stops at
+        // the missing connection instead.
+        for err in [
+            expect_err(client.member_add(&["http://m:2380".to_string()], true)).await,
+            expect_err(client.member_remove(u64::MAX)).await,
+            expect_err(client.member_update(u64::MAX, &["http://m:2380".to_string()])).await,
+            expect_err(client.member_promote(u64::MAX)).await,
+        ] {
+            assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_client_rejects_every_cluster_operation() {
+        let client = manual_client(ProcessGuard::new(), true);
+        for err in [
+            expect_err(client.member_list()).await,
+            expect_err(client.member_add(&["http://m:2380".to_string()], false)).await,
+            expect_err(client.member_remove(1)).await,
+            expect_err(client.member_update(1, &["http://m:2380".to_string()])).await,
+            expect_err(client.member_promote(1)).await,
+            expect_err(client.status(None)).await,
+            expect_err(client.defragment(None)).await,
+            expect_err(client.hash_kv(1, None)).await,
+            expect_err(client.alarms()).await,
+            expect_err(client.disarm_alarm(None)).await,
+            expect_err(client.move_leader(1)).await,
+        ] {
+            assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_arguments_are_checked_before_any_connection() {
+        let client = manual_client(ProcessGuard::new(), false);
+        for err in [
+            expect_err(client.hash_kv(0, None)).await,
+            expect_err(client.hash_kv(-1, None)).await,
+            expect_err(client.move_leader(0)).await,
+        ] {
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+        // A positive revision and identifier pass the argument check and
+        // stop at the missing connection: the hash goes to the shared
+        // client, the leader search needs a closed client to stay off
+        // the wire (the search itself needs real endpoints — the
+        // integration suite covers it).
+        let err = expect_err(client.hash_kv(1, None)).await;
+        assert!(matches!(err, Error::ClientClosed), "got {err:?}");
+        let closed = manual_client(ProcessGuard::new(), true);
+        let err = expect_err(closed.move_leader(u64::MAX)).await;
+        assert!(matches!(err, Error::ClientClosed), "got {err:?}");
     }
 
     #[tokio::test]

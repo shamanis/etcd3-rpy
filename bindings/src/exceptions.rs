@@ -114,8 +114,15 @@ pub(crate) fn mapping(err: &CoreError) -> Mapped {
 /// the installed package.
 pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
     let mapped = mapping(&err);
-    let needs_hint =
-        mapped.class == "EtcdAuthFailed" && mapped.message == "etcdserver: user name is empty";
+    // The data calls of a client without an identity read "etcdserver:
+    // user name is empty"; the maintenance calls — defragmentation,
+    // snapshot, hash — read "auth: user name is empty" (3.5.36). Both say
+    // nothing about the fix: point at both paths of `connect` without
+    // touching the etcd text (issue etcd3-py#41 made this error look like
+    // broken auth).
+    let needs_hint = mapped.class == "EtcdAuthFailed"
+        && (mapped.message == "etcdserver: user name is empty"
+            || mapped.message == "auth: user name is empty");
     let module = match py.import("etcd3_rpy.exceptions") {
         Ok(module) => module,
         Err(import_error) => return import_error,
@@ -140,11 +147,6 @@ pub(crate) fn map_error(py: Python<'_>, err: CoreError) -> PyErr {
     };
     match built {
         Ok(instance) => {
-            // The error of a client without a token or a certificate
-            // against a secured cluster reads "user name is empty", which
-            // says nothing about the fix; point at both paths of `connect`
-            // without touching the etcd text (issue etcd3-py#41 made this
-            // error look like broken auth).
             if needs_hint {
                 let _ = instance.call_method1(
                     "add_note",

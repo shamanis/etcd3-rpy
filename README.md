@@ -61,6 +61,14 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 - `LeaseGrantResponse`, `LeaseTimeToLiveResponse`, `LeaseKeepAliveResponse`,
   `LeaseRevokeResponse`, `AsyncKeepAliveStream` / `KeepAliveStream` — the
   lease vocabulary and the renewal streams
+- `client.cluster` — `member_list`, `member_add`, `member_remove`,
+  `member_update`, `member_promote`; `client.maintenance` — `status`,
+  `defragment`, `snapshot`, `hash_kv`, `alarms`, `disarm_alarm`,
+  `move_leader`; the addressed member is spelled with `endpoint` — async
+  and sync
+- `Member`, `Status`, `HashKVResponse`, `Alarm`,
+  `AsyncSnapshotStream` / `SnapshotStream` — the cluster and maintenance
+  vocabulary and the snapshot streams
 - `prefix_range_end(prefix)` — the end of the range covering a prefix
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
@@ -629,6 +637,108 @@ The user a certificate logs in as is created without a password —
 password, and `user_change_password` does not change that: etcd keeps it
 certificate-only.
 
+### Cluster and maintenance
+
+`client.cluster` shows and changes the membership; `client.maintenance`
+serves the health of the members and their databases.
+
+```python
+import asyncio
+from etcd3_rpy import AsyncClient
+
+
+async def main() -> None:
+    async with await AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        for member in await client.cluster.member_list():
+            print(member.id, member.name, member.peer_urls, member.client_urls)
+
+        # Without `endpoint` one of the connect addresses answers; with
+        # it — that exact member, spelled as one of the addresses above.
+        status = await client.maintenance.status()
+        print(status.version, status.db_size, status.db_size_in_use, status.errors)
+        status = await client.maintenance.status(endpoint="http://127.0.0.1:2379")
+        print("the leader is", status.leader)
+
+
+asyncio.run(main())
+```
+
+The calls that work on one member's database — `defragment`, `snapshot`,
+`hash_kv` — address it with the same keyword. A member that never
+started carries an empty name and no client URLs; a new member is
+registered with `member_add` and started by you against the peer URLs
+you registered (`member_add` returns the identifier etcd assigned), a
+learner joins with `learner=True` and votes after `member_promote`, a
+moved member is re-pointed with `member_update` and restarted by you,
+and `member_remove` makes its process exit on its own. The addresses
+you passed to `connect` never change by themselves — after a membership
+change, create a client with the addresses you want. etcd also refuses a
+membership change for five seconds after a start, a change or a leader
+election (`EtcdUnavailable` with "unhealthy cluster") — retry it.
+
+```python
+import asyncio
+import tempfile
+
+from etcd3_rpy import AsyncClient
+
+
+async def main() -> None:
+    async with await AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        # The chunks written one after another form the database file the
+        # etcd tools accept (`etcdutl snapshot restore`); the last 32
+        # bytes are the SHA-256 of everything before them.
+        with tempfile.TemporaryFile() as file:
+            async for chunk in await client.maintenance.snapshot():
+                file.write(chunk)
+            print(file.tell(), "bytes")
+
+        marker = await client.kv.put(b"doc/hash", b"point")
+        answer = await client.maintenance.hash_kv(marker.header.revision)
+        print(answer.hash, answer.compact_revision)
+
+        leader = await client.maintenance.status()
+        await client.maintenance.move_leader(leader.header.member_id)
+
+
+asyncio.run(main())
+```
+
+Two members agree when their `hash_kv` answers agree on `hash` and
+`compact_revision` — a compaction changes the hash of the same revision.
+
+When a database crosses its quota, writes fail with
+`RESOURCE_EXHAUSTED` and etcd raises a `NOSPACE` alarm; reads keep
+working. Disarming the alarm does not free anything — the next write
+raises it again — so the way back is: delete what you do not need,
+`compact`, `defragment`, then disarm. `disarm_alarm(alarm)` disarms one
+alarm; `disarm_alarm()` disarms every active one by one, because etcd
+silently ignores a request for "all members, all types". The rebuilds —
+defragmentation, the snapshot, `hash_kv` — need the `root` role; the
+status, the member list and the alarm list need only an identity.
+
+```python
+import asyncio
+from etcd3_rpy import AsyncClient
+
+
+async def main() -> None:
+    async with await AsyncClient.connect(["http://127.0.0.1:2379"]) as client:
+        alarms = await client.maintenance.alarms()
+        for alarm in alarms:
+            print(alarm.member_id, alarm.alarm)
+        if alarms:
+            await client.maintenance.disarm_alarm(alarm=alarms[0])
+
+
+asyncio.run(main())
+```
+
+`hash` (the whole-database hash etcd marks as testing-only) and
+`downgrade` are not in the API. The maintenance operations address one
+member directly: behind a load balancer or a proxy, `endpoint` may
+reach a different member than you intend.
+
 ### Errors
 
 Every error derives from `EtcdError`, so one handler catches anything the
@@ -636,9 +746,9 @@ library can raise. Branch by class, and by `code` for the status errors:
 
 | Exception | Base classes | When |
 | --- | --- | --- |
-| `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network, or the TLS handshake failed — the cause is in the message |
+| `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network, or the TLS handshake failed — the cause is in the message; a member being removed answers "raft: stopped" while it shuts down, and etcd calls a cluster with a member down "unhealthy cluster" |
 | `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
-| `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), auth is off (`FAILED_PRECONDITION`) |
+| `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), a maintenance call without the `root` role or without an identity (`UNKNOWN`), auth is off (`FAILED_PRECONDITION`) |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
 | `EtcdLeaseExpired` | `EtcdRequestError` | the lease is gone (expired, revoked or unknown): stop and re-acquire whatever it protected |
 | `EtcdServerError` | `EtcdStatusError` | etcd failed on its own side |
@@ -650,7 +760,7 @@ library can raise. Branch by class, and by `code` for the status errors:
 
 Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`.
 
-### Two things to know
+### Three things to know
 
 - **`connect` is lazy without credentials.** No traffic happens until the
   first operation; a dead etcd shows up as `EtcdUnavailable` there, and
@@ -660,6 +770,12 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 - **Fork is not supported.** A process created by `fork` after a client or
   the runtime was initialized cannot use them: operations raise
   `EtcdRuntimeError` instead of hanging. Create fresh clients in the child.
+- **Without `endpoint` a random member answers.** The connection spreads
+  its calls over the addresses you gave it; `status()`, `defragment()`,
+  `hash_kv()` and `snapshot()` act on whichever member answered. Pass
+  `endpoint=` — one of the `connect` addresses, spelled exactly the same —
+  when the operation must reach that member; behind a load balancer that
+  is the only way to be sure.
 
 ## Status
 
@@ -682,8 +798,11 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 - TLS: `https://` endpoints with `ca_cert`, a client `cert`/`key` pair
   and `server_name` on both clients; certificate login for passwordless
   users.
-- Cluster and maintenance APIs, and the compatibility shims
-  land step by step; see the changelog.
+- Cluster and maintenance: the `cluster` sub-API — the membership with
+  learners — and the `maintenance` sub-API — `status`, `defragment`, the
+  snapshot stream, `hash_kv`, alarms and the leadership hand-over, with
+  per-member addressing through `endpoint`, on both clients. The
+  compatibility shims land step by step; see the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
 ## Development
