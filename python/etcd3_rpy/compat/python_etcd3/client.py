@@ -41,6 +41,7 @@ from . import members as members_module
 from . import transactions
 from . import utils
 from . import watch as watch_module
+from .._stream import _WatchCore
 from .exceptions import (
     ConnectionTimeoutError,
     WatchTimedOut,
@@ -48,7 +49,7 @@ from .exceptions import (
     _handle_errors_gen,
     translate_error,
 )
-from .watch import _WatchCore, WatchResponse
+from .watch import WatchResponse
 
 __all__ = ["Alarm", "Etcd3Client", "KVMetadata", "Status", "Transactions", "client"]
 

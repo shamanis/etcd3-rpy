@@ -394,6 +394,93 @@ def manage_access_store_sync(endpoint: str) -> None:
 
 
 
+def migrate_from_etcd3_py(host: str, port: int) -> None:
+    """The etcd3-py migration: one import line, then the old API.
+
+    The sync and async forms, the utilities and the ``Err*`` tree, all
+    bounded: against no etcd at all each call fails fast and the
+    handlers catch it under both names.
+    """
+    from etcd3_rpy.compat import etcd3_py as old
+
+    client = old.Client(host, port)
+    try:
+        client.put("typing/etcd3-py", "v")
+        read = client.range("typing/etcd3-py")
+        assert read.count >= 0
+        if read.kvs is not None:
+            value: bytes = read.kvs[0].value
+            assert isinstance(value, bytes)
+        assert "kvs" in read or "kvs" not in read
+
+        txn = client.Txn()
+        committed = txn.If(txn.key("typing/etcd3-py").value == "v").Then(txn.put("typing/etcd3-py", "w")).commit()
+        assert committed.succeeded is True or "succeeded" not in committed
+
+        watcher = client.Watcher(key="typing/etcd3-py", max_retries=1)
+        watcher.onEvent(lambda event: None)
+        watcher.watch_once(timeout=0.2)
+
+        lease = client.Lease(5)
+        lease.grant()
+        lease.keepalive()
+        lease.cancel_keepalive()
+        lease.revoke()
+
+        lock = client.Lock("typing-lock", lock_ttl=30)
+        acquired = lock.acquire(timeout=0.2)
+        if acquired is not None and lock.is_acquired:
+            lock.release()
+
+        status = client.status()
+        assert isinstance(status.version, str)
+        version = client.version()
+        assert isinstance(version.etcdserver, str)
+        members = client.member_list()
+        assert members.header.revision >= 0
+    except old.errors.ErrCompacted:
+        pass
+    except old.errors.ConnectionFailedError:
+        pass
+    finally:
+        client.close()
+
+    # The same error caught the old way and the native way.
+    dead = old.Client(host, 1)
+    try:
+        dead.status()
+    except old.errors.ConnectionFailedError:
+        pass
+    dead2 = old.Client(host, 1)
+    try:
+        dead2.status()
+    except EtcdUnavailable:
+        pass
+
+
+async def migrate_from_etcd3_py_async(host: str, port: int) -> None:
+    """The etcd3-py async migration: the AioClient surface."""
+    from etcd3_rpy.compat import etcd3_py as old
+
+    aio = old.AioClient(host, port)
+    async with aio:
+        await aio.put("typing/etcd3-py-async", "v")
+        read = await aio.range("typing/etcd3-py-async")
+        assert read.count >= 0
+        version = await aio.version()
+        assert isinstance(version.etcdserver, str)
+        stream = aio.watch_create(key="typing/etcd3-py-async")
+        async with stream:
+            first = await stream.__anext__()
+            assert first.created is True
+        chunks = [chunk.blob async for chunk in aio.snapshot()]
+        assert isinstance(chunks, list)
+    try:
+        await aio.status()
+    except EtcdUnavailable:
+        pass
+
+
 def migrate_from_python_etcd3(host: str, port: int) -> None:
     """The python-etcd3 migration: one import line, then the old API.
 
@@ -484,6 +571,8 @@ def main() -> None:
         asyncio.run(cluster_and_maintenance(["http://127.0.0.1:2379"]))
         cluster_and_maintenance_sync(["http://127.0.0.1:2379"])
         migrate_from_python_etcd3("127.0.0.1", 2379)
+        migrate_from_etcd3_py("127.0.0.1", 2379)
+        asyncio.run(migrate_from_etcd3_py_async("127.0.0.1", 2379))
         if "--tls" in sys.argv:
             asyncio.run(connect_over_tls("https://127.0.0.1:2379"))
             connect_over_tls_sync("https://127.0.0.1:2379")
