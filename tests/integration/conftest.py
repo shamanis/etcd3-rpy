@@ -103,9 +103,12 @@ def start_etcd(
 
 
 def container_url(container: Any, scheme: str = "http", port: int = ETCD_CLIENT_PORT) -> str:
-    """The client URL of a (re)started container."""
+    """The client URL of a (re)started container. The host port is read
+    from the engine directly: testcontainers' own lookup has returned a
+    sibling port's mapping under Python 3.14."""
     host = container.get_container_host_ip()
-    return f"{scheme}://{host}:{container.get_exposed_port(port)}"
+    mapped = container.get_wrapped_container().attrs["NetworkSettings"]["Ports"][f"{port}/tcp"]
+    return f"{scheme}://{host}:{mapped[0]['HostPort']}"
 
 
 @pytest.fixture(scope="session")
