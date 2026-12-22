@@ -338,9 +338,30 @@ def mtls_etcd_url(tls_pki: Pki) -> Iterator[str]:
 
 # --- Cluster environment (step 8) ---
 
-# Members of a test cluster address each other and are reached by the tests
-# through this name: it resolves to the host engine from the dev container.
-CLUSTER_HOST = "host.docker.internal"
+def _resolve_cluster_host() -> str:
+    """The name that reaches the engine's published ports both from this
+    process and from the etcd members. Under Docker Desktop (macOS, the
+    dev container) `host.docker.internal` resolves; on a native Linux
+    engine (GitHub runners) the members live on the default bridge and
+    share the bridge gateway with the host."""
+    import socket
+
+    try:
+        socket.getaddrinfo("host.docker.internal", None)
+    except socket.gaierror:
+        pass
+    else:
+        return "host.docker.internal"
+    import docker
+
+    try:
+        network = docker.from_env().networks.get("bridge")
+        return str(network.attrs["IPAM"]["Config"][0]["Gateway"])
+    except Exception:  # noqa: BLE001 - a non-standard engine setup
+        return "127.0.0.1"
+
+
+CLUSTER_HOST = _resolve_cluster_host()
 
 T = TypeVar("T")
 
@@ -373,16 +394,22 @@ def _container_target() -> Path:
 
 def workspace_host_target() -> Path:
     """The host path of the workspace `target/` directory: the source a
-    volume mount must name for the host engine."""
-    import docker
+    volume mount must name for the host engine. Inside the dev container
+    the local path is a bind mount and translates through the engine;
+    on a host (GitHub runners, native Linux) the local path is already
+    the host path."""
+    name = os.environ.get("HOSTNAME")
+    if name:
+        with contextlib.suppress(Exception):
+            import docker
 
-    me = docker.from_env().containers.get(os.environ["HOSTNAME"])
-    host_workspace = next(
-        (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
-    )
-    if not host_workspace:
-        raise RuntimeError("the dev container workspace mount was not found")
-    return Path(host_workspace) / "target"
+            me = docker.from_env().containers.get(name)
+            host_workspace = next(
+                (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
+            )
+            if host_workspace:
+                return Path(host_workspace) / "target"
+    return _container_target()
 
 
 class Node:

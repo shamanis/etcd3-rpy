@@ -141,12 +141,25 @@ def make_pki() -> Pki:
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
 
-    host_ip = socket.gethostbyname("host.docker.internal")
+    sans = ["DNS:localhost", "IP:127.0.0.1"]
+    try:
+        sans.append("DNS:host.docker.internal")
+        sans.append(f"IP:{socket.gethostbyname('host.docker.internal')}")
+    except socket.gaierror:
+        # A native Linux engine (GitHub runners): the containers and the
+        # host share the default bridge gateway, so clients may use it.
+        try:
+            import docker
+
+            network = docker.from_env().networks.get("bridge")
+            sans.append(f"IP:{network.attrs['IPAM']['Config'][0]['Gateway']}")
+        except Exception:  # noqa: BLE001 - the address list stays minimal
+            pass
     server_extension = (
         "basicConstraints=CA:FALSE\n"
         "keyUsage=digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\n"
-        f"subjectAltName=DNS:host.docker.internal,DNS:localhost,IP:127.0.0.1,IP:{host_ip}\n"
+        f"subjectAltName={','.join(sans)}\n"
     )
 
     # The CA carries its basic constraints and key usage explicitly: the

@@ -5,6 +5,7 @@ directory is not a package)."""
 
 import base64
 import json
+import contextlib
 import os
 import shutil
 import ssl
@@ -141,15 +142,20 @@ def jwt_keys() -> tuple[Path, str]:
         ["openssl", "pkey", "-in", str(keys_dir / "priv.pem"), "-pubout", "-out", str(keys_dir / "pub.pem")],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    import docker  # testcontainers already pulled the SDK in
+    name = os.environ.get("HOSTNAME")
+    if name:
+        with contextlib.suppress(Exception):
+            import docker  # testcontainers already pulled the SDK in
 
-    me = docker.from_env().containers.get(os.environ["HOSTNAME"])
-    host_workspace = next(
-        (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
-    )
-    if not host_workspace:
-        raise RuntimeError("the dev container workspace mount was not found")
-    return keys_dir, str(Path(host_workspace) / "target" / "auth-keys")
+            me = docker.from_env().containers.get(name)
+            host_workspace = next(
+                (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
+            )
+            if host_workspace:
+                return keys_dir, str(Path(host_workspace) / "target" / "auth-keys")
+    # On a host (GitHub runners, native Linux) the local path is already
+    # the host path the etcd container mounts.
+    return keys_dir, str(Path(__file__).resolve().parents[1] / "target" / "auth-keys")
 
 
 
