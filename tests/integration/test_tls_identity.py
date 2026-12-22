@@ -88,7 +88,11 @@ def test_a_missing_client_certificate_is_a_network_error(
         with pytest.raises(EtcdUnavailable) as excinfo:
             await client.kv.get(b"r/x")
         await client.close()
-        assert "CertificateRequired" in str(excinfo.value), excinfo.value
+        # TLS 1.3 races the alert against the server's close: the cause
+        # is the alert name when it arrives, otherwise the transport
+        # close the client observes.
+        message = str(excinfo.value)
+        assert "CertificateRequired" in message or "broken pipe" in message, excinfo.value
 
     asyncio.run(scenario())
 
@@ -104,7 +108,8 @@ def test_a_client_certificate_of_another_ca_is_a_network_error(
         with pytest.raises(EtcdUnavailable) as excinfo:
             await client.kv.get(b"r/x")
         await client.close()
-        assert "UnknownCA" in str(excinfo.value), excinfo.value
+        message = str(excinfo.value)
+        assert "UnknownCA" in message or "broken pipe" in message, excinfo.value
 
     asyncio.run(scenario())
 
