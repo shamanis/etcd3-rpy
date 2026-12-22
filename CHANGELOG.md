@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The `etcd3_rpy.compat.python_etcd3` compatibility layer: code written
+  for python-etcd3 0.12.0 changes only its import lines (`import etcd3`
+  becomes `from etcd3_rpy.compat import python_etcd3 as etcd3`; the
+  module names `client`, `transactions`, `locks`, `leases`, `members`,
+  `events`, `exceptions`, `utils`, `etcdrpc` and `watch` are all in
+  place). The layer runs on the synchronous client: tuple reads with
+  `KVMetadata`, the read options upstream accepted but ignored, writes
+  and deletes in the upstream shapes, transactions with comparison
+  operators and nested transactions, the three watch forms with the
+  per-revision responses, `Lease` and `Lock` (upstream's algorithm,
+  without tenacity), members, status, defragmentation, snapshots and
+  alarms, and exception classes that carry their native counterparts as
+  base classes. The client's `timeout` bounds every blocking operation;
+  deliberate differences from python-etcd3 are listed in the README's
+  migration table.
 - The `cluster` sub-API on both clients: `member_list`, `member_add`
   (`learner=True` for a member without a vote), `member_remove`,
   `member_update` and `member_promote`. A registered member is started by

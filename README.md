@@ -5,7 +5,8 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 - Native gRPC transport on top of [`etcd-client`](https://crates.io/crates/etcd-client)
 - Async-first API with a matching synchronous client
 - Type stubs included, Python 3.12+
-- Compatibility shims for painless migration from `python-etcd3` and `etcd3-py` (planned)
+- Compatibility shim for painless migration from `python-etcd3`, one import
+  line away; a shim for `etcd3-py` is planned
 
 > Early development — nothing is published yet. See [CHANGELOG.md](CHANGELOG.md)
 > for progress.
@@ -72,6 +73,8 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
 - `prefix_range_end(prefix)` — the end of the range covering a prefix
 - `configure(worker_threads=None, max_blocking_threads=None)` — async
   runtime tuning, only before the first operation
+- `etcd3_rpy.compat.python_etcd3` — the python-etcd3 compatibility layer,
+  see [Migrating from python-etcd3](#migrating-from-python-etcd3)
 
 Keys and values are raw `bytes`, exactly as etcd stores them.
 
@@ -739,6 +742,135 @@ asyncio.run(main())
 member directly: behind a load balancer or a proxy, `endpoint` may
 reach a different member than you intend.
 
+### Migrating from python-etcd3
+
+The compatibility layer lives under the old project's name — the import
+name `etcd3` belongs to the old clients themselves, which keep working
+side by side with this library. Code written for python-etcd3 0.12.0
+changes only its import lines:
+
+```python
+from etcd3_rpy.compat import python_etcd3 as etcd3
+from etcd3_rpy.compat.python_etcd3 import Etcd3Client, Lock
+from etcd3_rpy.compat.python_etcd3.transactions import Put
+from etcd3_rpy.compat.python_etcd3.events import PutEvent
+from etcd3_rpy.compat.python_etcd3 import exceptions
+
+assert callable(etcd3.client)
+assert issubclass(exceptions.ConnectionFailedError, etcd3.Etcd3Exception)
+```
+
+Everything else keeps working: the tuple reads, the comparison-operator
+transactions, the three watch forms, the lease and lock objects, the
+members and the maintenance calls — every one of them runs through this
+library's synchronous client and its Rust core:
+
+```python
+from etcd3_rpy.compat import python_etcd3 as etcd3
+
+etcd = etcd3.client(host="127.0.0.1", port=2379)
+
+etcd.put("/doot/key", "hello")
+value, metadata = etcd.get("/doot/key")
+assert value == b"hello" and metadata.version == 1
+
+succeeded, _ = etcd.transaction(
+    compare=[etcd.transactions.value("/doot/key") == "hello"],
+    success=[etcd.transactions.put("/doot/key", "changed")],
+)
+assert succeeded
+
+lease = etcd.lease(60)
+etcd.put("/doot/leased", "v", lease=lease)
+lease.refresh()
+lease.revoke()
+
+with etcd.lock("/doot/lock", ttl=30) as lock:
+    assert lock.is_acquired()
+
+etcd.close()
+```
+
+Watches keep all three forms:
+
+```python
+from etcd3_rpy.compat import python_etcd3 as etcd3
+
+etcd = etcd3.client(host="127.0.0.1", port=2379)
+etcd.put("/doot/watch", "first")
+
+events, cancel = etcd.watch("/doot/watch", prev_kv=True)
+etcd.put("/doot/watch", "second")
+event = next(events)
+assert event.value == b"second" and event.prev_value == b"first"
+cancel()
+
+seen = []
+watch_id = etcd.add_watch_callback("/doot/watch", seen.append)
+etcd.put("/doot/watch", "third")
+import time
+
+deadline = time.monotonic() + 5
+while not seen and time.monotonic() < deadline:
+    time.sleep(0.05)
+etcd.cancel_watch(watch_id)
+assert seen and seen[0].events[0].value == b"third"
+etcd.close()
+```
+
+Status and the snapshot, written to a file the etcd tools accept:
+
+```python
+import hashlib
+import tempfile
+
+from etcd3_rpy.compat import python_etcd3 as etcd3
+
+etcd = etcd3.client(host="127.0.0.1", port=2379)
+
+status = etcd.status()
+assert status.version.startswith("3.")
+assert status.leader is not None
+
+with tempfile.TemporaryFile() as file_obj:
+    etcd.snapshot(file_obj)
+    file_obj.seek(0)
+    data = file_obj.read()
+    assert len(data) > 32
+    assert hashlib.sha256(data[:-32]).digest() == data[-32:]
+
+etcd.close()
+```
+
+The `timeout` argument of the client bounds every blocking operation: a
+call that outlives it raises `ConnectionTimeoutError` while the call
+itself finishes in the background. Iterating a running watch is never
+time-limited.
+
+**Differences from python-etcd3 0.12.0** — each one deliberate, the
+upstream behaviour it replaces measured on etcd 3.5:
+
+| In python-etcd3 | Here |
+| --- | --- |
+| `limit`, `revision`, `count_only`, `min_*`/`max_*` accepted and silently ignored | they work, and `get` accepts them too |
+| a transaction branch of `None` dies with `TypeError` | an omitted branch means "no operations" |
+| `put(..., prev_kv=True)` answers an empty protobuf message | `prev_kv` is `None` when the key was new |
+| `watch_once` on a compacted revision dies with `AttributeError` | `RevisionCompactedError` with `compacted_revision` |
+| `watch()` after `close()` hangs forever | an error, immediately |
+| `disarm_alarm()` only disarms a synthetic member-0 alarm | every active alarm is disarmed, as the old documentation promised |
+| certificate arguments without `ca_cert` silently stay plaintext | they turn TLS on, verified against the system roots |
+| a contended `Lock.acquire()` dies with `TypeError` on tenacity ≥ 7 | the retry loop is plain Python; it works |
+| raw `grpc.RpcError` for everything else | native error classes with `code` and `message`, catchable under the old names too |
+| `to_bytes(42)` dies with `AttributeError` inside `encode` | `TypeError` naming the type |
+| `Lock("name")` without a client fails later with `AttributeError` | `ValueError` at creation |
+
+Not carried over: `hash()` and `create_alarm()` (absent from this
+library's core), `client.watcher` and the `Watcher` machinery, the
+protobuf modules (`etcdrpc` carries only the enum constants),
+`EtcdTokenCallCredentials`, any effect of `grpc_options`, and the
+`WatchResponse` progress notifications (`progress_notify` is accepted
+and has no effect — the native stream carries events only).
+
 ### Errors
 
 Every error derives from `EtcdError`, so one handler catches anything the
@@ -801,8 +933,10 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
 - Cluster and maintenance: the `cluster` sub-API — the membership with
   learners — and the `maintenance` sub-API — `status`, `defragment`, the
   snapshot stream, `hash_kv`, alarms and the leadership hand-over, with
-  per-member addressing through `endpoint`, on both clients. The
-  compatibility shims land step by step; see the changelog.
+  per-member addressing through `endpoint`, on both clients.
+- Compatibility: the `python-etcd3` shim ships in
+  `etcd3_rpy.compat.python_etcd3`; the `etcd3-py` shim is planned. See
+  the migration section above and the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
 ## Development
