@@ -17,6 +17,7 @@ from etcd3_rpy import (
     EtcdCompacted,
     EtcdError,
     EtcdLeaseExpired,
+    EtcdUnavailable,
     EtcdWatchCancelled,
     EtcdWatchInterrupted,
     Event,
@@ -393,6 +394,75 @@ def manage_access_store_sync(endpoint: str) -> None:
 
 
 
+def migrate_from_python_etcd3(host: str, port: int) -> None:
+    """The python-etcd3 migration: one import line, then the old API.
+
+    Every operation stays bounded: against no etcd at all each call
+    fails fast, and the handlers below catch it under both names.
+    """
+    from etcd3_rpy.compat import python_etcd3 as etcd3
+
+    client = etcd3.client(host=host, port=port)
+    try:
+        value, metadata = client.get("/typing/compat")
+        if value is not None and metadata is not None:
+            assert isinstance(metadata.key, bytes)
+            assert metadata.response_header is not None
+        client.put("/typing/compat", b"v")
+        replaced: bool = client.replace("/typing/compat", b"v", b"w")
+        assert isinstance(replaced, bool)
+        succeeded, responses = client.transaction(
+            compare=[client.transactions.value("/typing/compat") == b"w"],
+            success=[client.transactions.put("/typing/compat", b"again")],
+            failure=[],
+        )
+        assert isinstance(succeeded, bool)
+        assert isinstance(responses[0].response_put.header.revision, int)
+
+        events, cancel = client.watch("/typing/compat")
+        cancel()
+        one_event = client.watch_once("/typing/compat", timeout=0.5)
+
+        lease = client.lease(30)
+        renewals = lease.refresh()
+        assert renewals[0].ID == lease.id
+
+        lock = client.lock("/typing/lock", ttl=30)
+        acquired: bool = lock.acquire(timeout=0.5)
+        assert isinstance(acquired, bool)
+        if acquired:
+            lock.release()
+
+        member = next(iter(client.members), None)
+        assert member is None or isinstance(member.id, int)
+
+        st = client.status()
+        assert st.leader is None or isinstance(st.leader.id, int)
+
+        for name in (
+            etcd3.exceptions.ConnectionFailedError,
+            etcd3.exceptions.WatchTimedOut,
+        ):
+            assert issubclass(name, etcd3.Etcd3Exception)
+            assert issubclass(name, EtcdError)
+    except etcd3.exceptions.ConnectionFailedError:
+        pass
+    finally:
+        client.close()
+
+    # The same error caught the old way and the native way.
+    dead = etcd3.client(host=host, port=1)
+    try:
+        dead.get("/typing/compat")
+    except etcd3.exceptions.ConnectionFailedError:
+        pass
+    dead2 = etcd3.client(host=host, port=1)
+    try:
+        dead2.status()
+    except EtcdUnavailable:
+        pass
+
+
 def main() -> None:
     # The file is a type-checking fixture; running it only proves the
     # stubs install and import. No etcd is implied at these addresses.
@@ -413,6 +483,7 @@ def main() -> None:
         manage_access_store_sync("http://127.0.0.1:2379")
         asyncio.run(cluster_and_maintenance(["http://127.0.0.1:2379"]))
         cluster_and_maintenance_sync(["http://127.0.0.1:2379"])
+        migrate_from_python_etcd3("127.0.0.1", 2379)
         if "--tls" in sys.argv:
             asyncio.run(connect_over_tls("https://127.0.0.1:2379"))
             connect_over_tls_sync("https://127.0.0.1:2379")
