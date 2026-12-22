@@ -315,10 +315,13 @@ def mtls_etcd_url(tls_pki: Pki) -> Iterator[str]:
         # A restart keeps the confused forwards, so the fallback tears the
         # container down and starts a fresh one on fresh ports; a genuine
         # setup error still raises on the second pass.
-        for attempt in range(2):
+        for attempt in range(3):
             if container is not None:
                 container.stop(force=True)
                 container = None
+                # Let the stale forwards of the confused container expire
+                # before a fresh one takes fresh ports.
+                time.sleep(3)
             container, url = start_etcd(
                 extra_args=mtls_args,
                 volumes=tls_pki.mount(),

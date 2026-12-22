@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "etcd3-rpy"
-version = "0.0.0"
+version = "0.1.0"
 description = "Async-first Python client for etcd with a Rust core."
 readme = "README.md"
 license = "MIT"
