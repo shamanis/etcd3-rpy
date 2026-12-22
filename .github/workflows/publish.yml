@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: the tag must match pyproject.toml, and the version must not be the dev placeholder
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: install protoc (needed by etcd-client's build script during the wheel-from-sdist check)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: sdist
@@ -63,7 +63,7 @@ jobs:
         with:
           command: build
           args: --out dist --sdist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
           path: dist
@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: wheel (manylinux_2_34, native)
         uses: PyO3/maturin-action@v1
         with:
@@ -91,7 +91,7 @@ jobs:
             unzip -q -o /tmp/protoc.zip -d /usr/local
             protoc --version
           args: --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64
           path: dist
@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: wheel (manylinux_2_34, native)
         uses: PyO3/maturin-action@v1
         with:
@@ -119,7 +119,7 @@ jobs:
             unzip -q -o /tmp/protoc.zip -d /usr/local
             protoc --version
           args: --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-arm64
           path: dist
@@ -127,10 +127,10 @@ jobs:
 
   macos-arm64:
     name: wheel (macos arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: install protoc (needed by etcd-client's build script)
         run: brew install protobuf
       - name: wheel (Apple Silicon, native)
@@ -138,7 +138,7 @@ jobs:
         with:
           target: aarch64-apple-darwin
           args: --out dist -i python3.12
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-macos-arm64
           path: dist
@@ -154,7 +154,7 @@ jobs:
       id-token: write
     steps:
       - name: download all distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: dist-*
