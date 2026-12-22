@@ -56,6 +56,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: install protoc (needed by etcd-client's build script during the wheel-from-sdist check)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: sdist
         uses: PyO3/maturin-action@v1
         with:
@@ -78,8 +80,16 @@ jobs:
         with:
           target: x86_64
           manylinux: "2_34"
+          # etcd-client's build script needs a protoc the AlmaLinux repos
+          # cannot provide: their 3.14 predates proto3 optional (used by
+          # the etcd rpc protos), and the well-known types live in a
+          # separate package. The official binary carries both.
           before-script-linux: |
-            dnf install -y protobuf-compiler
+            set -e
+            dnf install -y -q unzip
+            curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-x86_64.zip
+            unzip -q -o /tmp/protoc.zip -d /usr/local
+            protoc --version
           args: --out dist
       - uses: actions/upload-artifact@v4
         with:
@@ -98,8 +108,16 @@ jobs:
         with:
           target: aarch64
           manylinux: "2_34"
+          # etcd-client's build script needs a protoc the AlmaLinux repos
+          # cannot provide: their 3.14 predates proto3 optional (used by
+          # the etcd rpc protos), and the well-known types live in a
+          # separate package. The official binary carries both.
           before-script-linux: |
-            dnf install -y protobuf-compiler
+            set -e
+            dnf install -y -q unzip
+            curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-aarch_64.zip
+            unzip -q -o /tmp/protoc.zip -d /usr/local
+            protoc --version
           args: --out dist
       - uses: actions/upload-artifact@v4
         with:
