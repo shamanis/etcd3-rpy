@@ -4,6 +4,8 @@ from typing import Any
 
 import pytest
 
+from conftest import CLUSTER_HOST, HOST_ADDRESS
+
 from etcd3_rpy.compat import etcd3_py as etcd3
 from etcd3_rpy.compat.etcd3_py import models
 from etcd3_rpy.compat.etcd3_py.errors import (
@@ -80,7 +82,7 @@ def test_the_member_add_and_remove(own_cluster: Any) -> None:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             free = sock.getsockname()[1]
-        peer = "http://host.docker.internal:%d" % free
+        peer = "http://%s:%d" % (CLUSTER_HOST, free)
         added = local.member_add([peer])
         assert added.member.ID != 0
         assert added.member.peerURLs == [peer]

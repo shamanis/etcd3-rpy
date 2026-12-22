@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import pytest
 
+from conftest import CLUSTER_HOST, HOST_ADDRESS
+
 from etcd3_rpy import (
     AsyncClient,
     Client,
@@ -98,7 +100,7 @@ def test_client_survives_etcd_restart() -> None:
         auto_remove=False,
         ports={"2379/tcp": ("0.0.0.0", 22379)},
     )
-    url = "http://host.docker.internal:22379"
+    url = "http://%s:22379" % HOST_ADDRESS
 
     def healthy() -> bool:
         try:

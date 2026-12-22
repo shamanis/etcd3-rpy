@@ -363,6 +363,12 @@ def _resolve_cluster_host() -> str:
 
 CLUSTER_HOST = _resolve_cluster_host()
 
+# The address a test process uses to reach a container's published port:
+# the same name as CLUSTER_HOST under Docker Desktop (macOS, the dev
+# container); on a native Linux engine the ports are published on the
+# runner itself.
+HOST_ADDRESS = "127.0.0.1" if CLUSTER_HOST != "host.docker.internal" else CLUSTER_HOST
+
 T = TypeVar("T")
 
 

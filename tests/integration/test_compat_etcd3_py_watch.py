@@ -249,7 +249,7 @@ def test_the_watcher_survives_the_etcd_restart(own_cluster: Any) -> None:
     host, port = node.url.split("//", 1)[1].split(":")
     client = etcd3.Client(host, int(port), timeout=5)
     seen: "list[Any]" = []
-    watcher = client.Watcher(key="wf-rs", max_retries=3)
+    watcher = client.Watcher(key="wf-rs", max_retries=10)
     watcher.onEvent(lambda e: seen.append(e))
     watcher.runDaemon()
     time.sleep(0.5)

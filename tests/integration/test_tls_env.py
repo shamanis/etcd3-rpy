@@ -72,7 +72,9 @@ def test_mtls_etcd_requires_a_client_certificate(mtls_etcd_url: str, tls_pki) ->
     answers."""
     host, port = mtls_etcd_url.removeprefix("https://").split(":")
     no_certificate = ssl.create_default_context(cafile=str(tls_pki.ca))
-    sock = _tls_socket(host, port, no_certificate, server_name="host.docker.internal")
+    # The name the ssl module verifies is the name the URL dials: it is
+    # the one the server certificate's SAN covers in every environment.
+    sock = _tls_socket(host, port, no_certificate, server_name=host)
     try:
         with pytest.raises((ssl.SSLError, ConnectionError)):
             sock.sendall(b"GET /health HTTP/1.1\r\nHost: probe\r\nConnection: close\r\n\r\n")

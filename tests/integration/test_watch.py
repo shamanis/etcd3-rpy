@@ -13,6 +13,8 @@ from uuid import uuid4
 
 import pytest
 
+from conftest import CLUSTER_HOST, HOST_ADDRESS
+
 from etcd3_rpy import (
     AsyncClient,
     EtcdAuthFailed,
@@ -488,7 +490,7 @@ def test_interruption_and_resume(etcd_url: str) -> None:
     import contextlib
 
     etcd = run_own_etcd(22381)
-    url = "http://host.docker.internal:22381"
+    url = "http://%s:22381" % HOST_ADDRESS
 
     async def scenario() -> None:
         from etcd3_rpy import Client

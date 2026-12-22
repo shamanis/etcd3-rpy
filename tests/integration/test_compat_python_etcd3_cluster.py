@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import pytest
 
+from conftest import CLUSTER_HOST
+
 from etcd3_rpy import EtcdError
 from etcd3_rpy.compat import python_etcd3 as compat
 from etcd3_rpy.compat.python_etcd3 import etcdrpc
@@ -58,9 +60,10 @@ def test_add_and_remove_a_member(own_cluster) -> None:
         # A membership change needs the leader healthy for the health
         # interval (5 s) after the cluster start.
         time.sleep(6)
-        added = etcd.add_member(["http://host.docker.internal:12380"])
+        peer = "http://%s:12380" % CLUSTER_HOST
+        added = etcd.add_member([peer])
         assert isinstance(added.id, int)
-        assert added.peer_urls == ["http://host.docker.internal:12380"]
+        assert added.peer_urls == [peer]
         assert added.name == ""
         assert added.client_urls == []
         ids = {member.id for member in etcd.members}

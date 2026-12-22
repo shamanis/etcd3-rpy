@@ -16,6 +16,8 @@ from uuid import uuid4
 
 import pytest
 
+from conftest import CLUSTER_HOST, HOST_ADDRESS
+
 from etcd3_rpy import (
     AsyncClient,
     Client,
@@ -266,7 +268,7 @@ def test_operations_survive_an_etcd_restart() -> None:
         auto_remove=False,
         ports={"2379/tcp": ("0.0.0.0", 22380)},
     )
-    url = "http://host.docker.internal:22380"
+    url = "http://%s:22380" % HOST_ADDRESS
     gateway = Gateway(url)
 
     def healthy() -> bool:

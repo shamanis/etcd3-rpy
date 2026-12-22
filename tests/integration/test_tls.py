@@ -19,9 +19,29 @@ from etcd3_rpy import AsyncClient, Client, EtcdUnavailable
 pytestmark = pytest.mark.integration
 
 
+def host_name() -> str:
+    """The name the TLS clients dial the server by: `host.docker.internal`
+    under Docker Desktop (macOS, the dev container); on a native Linux
+    engine (GitHub runners) the published port sits on the runner itself,
+    so the clients dial `localhost`."""
+    try:
+        socket.getaddrinfo("host.docker.internal", None)
+    except socket.gaierror:
+        return "localhost"
+    return "host.docker.internal"
+
+
 def host_ip() -> str:
     """The address sibling containers are reached by, inside the SAN."""
-    return socket.gethostbyname("host.docker.internal")
+    try:
+        return socket.gethostbyname(host_name())
+    except socket.gaierror:
+        # A native Linux engine (GitHub runners): the test process and
+        # the containers share the default bridge.
+        import docker
+
+        network = docker.from_env().networks.get("bridge")
+        return str(network.attrs["IPAM"]["Config"][0]["Gateway"])
 
 
 def split(url: str) -> tuple[str, str]:
@@ -142,7 +162,7 @@ def test_connect_is_lazy_even_with_tls_arguments(tls_pki) -> None:
     async def scenario() -> None:
         # A dead port: connect must not raise; the first operation does.
         client = await AsyncClient.connect(
-            ["https://host.docker.internal:1"], ca_cert=str(tls_pki.other_ca)
+            [f"https://{host_name()}:1"], ca_cert=str(tls_pki.other_ca)
         )
         with pytest.raises(EtcdUnavailable):
             await client.kv.get(b"tls/x")

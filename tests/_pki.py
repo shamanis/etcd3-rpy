@@ -19,6 +19,8 @@ The generated set:
 - `alice-other` — CN `alice`, signed by `other-ca`.
 """
 
+import contextlib
+import os
 import shutil
 import socket
 import subprocess
@@ -185,10 +187,20 @@ def make_pki() -> Pki:
         _sign(directory, name, "other-ca" if name == "alice-other" else "ca", _CLIENT_EXTENSION)
     _expired_server_certificate(directory)
 
-    me = docker.from_env().containers.get(__import__("os").environ["HOSTNAME"])
-    host_workspace = next(
-        (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
-    )
-    if not host_workspace:
-        raise RuntimeError("the dev container workspace mount was not found")
-    return Pki(dir=directory, host_dir=str(Path(host_workspace) / "target" / "tls-pki"))
+    name = os.environ.get("HOSTNAME")
+    host_dir = None
+    if name:
+        with contextlib.suppress(Exception):
+            import docker
+
+            me = docker.from_env().containers.get(name)
+            host_workspace = next(
+                (m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"), None
+            )
+            if host_workspace:
+                host_dir = str(Path(host_workspace) / "target" / "tls-pki")
+    if host_dir is None:
+        # On a host (GitHub runners, native Linux) the local path is
+        # already the host path the etcd container mounts.
+        host_dir = str(directory)
+    return Pki(dir=directory, host_dir=host_dir)

@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import pytest
 
+from conftest import CLUSTER_HOST, HOST_ADDRESS
+
 from etcd3_rpy import (
     AsyncClient,
     Client,
@@ -498,7 +500,7 @@ def test_stopping_etcd_ends_the_stream_with_unavailable() -> None:
 
     async def scenario() -> None:
         etcd = run_own_etcd(22431)
-        url = "http://host.docker.internal:22431"
+        url = "http://%s:22431" % HOST_ADDRESS
         try:
             await wait_healthy(url)
             client = await AsyncClient.connect([url])
