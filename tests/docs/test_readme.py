@@ -98,7 +98,9 @@ def test_readme_block_runs(index: int) -> None:
         process = subprocess.run(
             [sys.executable, "-c", source.replace("http://127.0.0.1:2379", url).replace(
                 "https://127.0.0.1:2379", url
-            ).replace('host="127.0.0.1", port=2379', f'host="{host}", port={port}')],
+            ).replace('host="127.0.0.1", port=2379', f'host="{host}", port={port}')
+             .replace('Client("127.0.0.1", 2379)', f'Client("{host}", {port})')
+             .replace('AioClient("127.0.0.1", 2379)', f'AioClient("{host}", {port})')],
             capture_output=True,
             text=True,
             timeout=60,

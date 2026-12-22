@@ -24,6 +24,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   base classes. The client's `timeout` bounds every blocking operation;
   deliberate differences from python-etcd3 are listed in the README's
   migration table.
+- The `etcd3_rpy.compat.etcd3_py` compatibility layer: code written for
+  etcd3-py 0.1.6 changes only its import line (`import etcd3` becomes
+  `from etcd3_rpy.compat import etcd3_py as etcd3`; the module tree —
+  `baseclient`, `client`, `aio_client`, `models`, `errors`, `apis`,
+  `stateful`, `utils` — is in place, with `apis` composed into the
+  clients as the upstream mixins were). The synchronous `Client` runs on
+  the synchronous client and the asynchronous `AioClient` on the async
+  one. The answers are the gateway-shaped models — classes named after
+  the swagger definitions with attributes by the gateway names and `in`
+  over the fields the server sent — and the forty-two `Err*` classes
+  carry their native counterparts as base classes. The `Txn`, `Watcher`,
+  `Lease` and `Lock` utilities keep their upstream forms; the `Watcher`
+  reconnection survives etcd being down for up to `max_retries`
+  attempts. UTF-8 values, credentials at construction, a working
+  `role_revoke_permission`, and the deliberate differences from etcd3-py
+  are listed in the README's migration section.
 - The `cluster` sub-API on both clients: `member_list`, `member_add`
   (`learner=True` for a member without a vote), `member_remove`,
   `member_update` and `member_promote`. A registered member is started by

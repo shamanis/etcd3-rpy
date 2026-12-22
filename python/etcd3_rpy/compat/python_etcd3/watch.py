@@ -1,4 +1,4 @@
-"""The watch plumbing of the compatibility layer.
+"""The watch plumbing of the python-etcd3 compatibility layer.
 
 The native watch stream delivers one event per ``next()``; python-etcd3
 delivered responses, one per revision of etcd, with a header. This
@@ -7,10 +7,10 @@ grouped into a :class:`WatchResponse`, and stream errors are translated
 into the layer's exception classes.
 
 Every running watch is served by a daemon feeder thread that pulls the
-native stream into a queue; the consumer either reads grouped responses
-from it (the iterator and one-shot forms, with a deadline) or receives
-them through its callback on a second daemon thread (the callback
-form).
+native stream into a queue (the shared :class:`_WatchCore`); the
+consumer either reads grouped responses from it (the iterator and
+one-shot forms, with a deadline) or receives them through its callback
+on a second daemon thread (the callback form).
 """
 
 import logging
@@ -18,12 +18,13 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any, Literal
+from typing import Any
 
 from etcd3_rpy._native import Event as _NativeEvent
 from etcd3_rpy._native import WatchStream as _WatchStream
 from etcd3_rpy.exceptions import EtcdError
 
+from .._stream import _WatchCore
 from .events import Event, new_event
 from .exceptions import WatchTimedOut, translate_error
 
@@ -34,10 +35,6 @@ _log = logging.getLogger(__name__)
 # etcd sends the events of one revision together; a grouped response is
 # finished once no same-revision event arrives within this window.
 _GRACE = 0.02
-
-_Item = "_NativeEvent | Exception | None"
-
-_TakeKind = Literal["event", "error", "closed", "timeout"]
 
 _EMPTY = object()  # the "nothing held" marker of the one-slot lookahead
 
@@ -60,54 +57,6 @@ class WatchResponse:
 def _event_revision(event: _NativeEvent) -> int:
     kv = event.kv
     return 0 if kv is None else kv.mod_revision
-
-
-class _WatchCore:
-    """One running iterator watch: the native stream and its feeder.
-
-    The feeder thread pulls the native stream into a queue; the consumer
-    groups the events through :func:`_grouped`, optionally against a
-    deadline (the one-shot form). :meth:`cancel` closes the stream,
-    which wakes a waiting consumer, and is safe to repeat.
-    """
-
-    def __init__(self, stream: _WatchStream) -> None:
-        self._stream = stream
-        self._queue: "queue.Queue[Any]" = queue.Queue()
-        self._canceled = False
-
-    def start(self, name: str) -> None:
-        threading.Thread(name=name, target=self._feed, daemon=True).start()
-
-    def cancel(self) -> None:
-        """Stop the watch; safe to call more than once."""
-        if self._canceled:
-            return
-        self._canceled = True
-        self._stream.close()
-
-    def take(self, timeout: float | None) -> tuple[_TakeKind, Any]:
-        """The next queue item: an event, an error, the end, or a timeout."""
-        if timeout is None:
-            item = self._queue.get()
-        else:
-            try:
-                item = self._queue.get(timeout=max(timeout, 0.0))
-            except queue.Empty:
-                return "timeout", None
-        if item is None:
-            return "closed", None
-        if isinstance(item, Exception):
-            return "error", item
-        return "event", item
-
-    def _feed(self) -> None:
-        try:
-            for event in self._stream:
-                self._queue.put(event)
-        except Exception as exc:
-            self._queue.put(exc)
-        self._queue.put(None)
 
 
 def _pull_queue(core: _WatchCore, deadline: float | None) -> Any:

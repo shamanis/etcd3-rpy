@@ -5,8 +5,8 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 - Native gRPC transport on top of [`etcd-client`](https://crates.io/crates/etcd-client)
 - Async-first API with a matching synchronous client
 - Type stubs included, Python 3.12+
-- Compatibility shim for painless migration from `python-etcd3`, one import
-  line away; a shim for `etcd3-py` is planned
+- Compatibility shims for painless migration from the old clients,
+  `python-etcd3` and `etcd3-py`, one import line away
 
 > Early development — nothing is published yet. See [CHANGELOG.md](CHANGELOG.md)
 > for progress.
@@ -75,6 +75,8 @@ with etcd3_rpy.Client.connect(["http://127.0.0.1:2379"]) as client:
   runtime tuning, only before the first operation
 - `etcd3_rpy.compat.python_etcd3` — the python-etcd3 compatibility layer,
   see [Migrating from python-etcd3](#migrating-from-python-etcd3)
+- `etcd3_rpy.compat.etcd3_py` — the etcd3-py compatibility layer, see
+  [Migrating from etcd3-py](#migrating-from-etcd3-py)
 
 Keys and values are raw `bytes`, exactly as etcd stores them.
 
@@ -871,6 +873,171 @@ protobuf modules (`etcdrpc` carries only the enum constants),
 `WatchResponse` progress notifications (`progress_notify` is accepted
 and has no effect — the native stream carries events only).
 
+### Migrating from etcd3-py
+
+The second old client, [etcd3-py](https://github.com/revolution1/etcd3-py)
+(`pip install etcd3-py`, unreleased since 2019), has two clients of its own:
+the synchronous `etcd3.Client` and the asynchronous `etcd3.AioClient`. The
+compatibility layer keeps both forms — the sync one on this library's
+synchronous client, the async one on its async client — and the old
+responses, exceptions and utilities. Code written for etcd3-py 0.1.6
+changes only its import lines:
+
+```python
+from etcd3_rpy.compat import etcd3_py as etcd3
+from etcd3_rpy.compat.etcd3_py import Client, AioClient, EventType
+from etcd3_rpy.compat.etcd3_py.errors import ErrCompacted
+from etcd3_rpy.compat.etcd3_py.stateful.watch import Watcher
+
+assert etcd3.__version__ == "0.1.6"  # the mirrored release
+assert EventType.PUT.value == "PUT"
+```
+
+Every call runs through this library's bridge; the answers are the
+gateway-shaped models the old client produced — classes named after the
+swagger definitions, attributes by the gateway names, `in` and iteration
+over the fields the server actually sent:
+
+```python
+from etcd3_rpy.compat import etcd3_py as etcd3
+
+etcd = etcd3.Client("127.0.0.1", 2379)
+
+etcd.put("doot/key", "hello")
+r = etcd.range("doot/key")
+assert r.kvs[0].value == b"hello" and r.kvs[0].version == 1
+assert "kvs" in r and r.count == 1
+
+r = etcd.txn(
+    compare=[{"result": "EQUAL", "target": "VALUE", "key": "doot/key", "value": "hello"}],
+    success=[{"request_put": {"key": "doot/key", "value": "changed"}}],
+    failure=[],
+)
+assert r.succeeded is True
+
+lease = etcd.lease_grant(60)
+etcd.put("doot/leased", "v", lease=lease.ID)
+etcd.lease_keep_alive_once(lease.ID)
+etcd.lease_revoke(lease.ID)
+
+with etcd.Lock("doot-lock", lock_ttl=30) as lock:
+    assert lock.is_acquired
+
+etcd.close()
+```
+
+The utilities keep their upstream forms: `Txn` with comparison operators,
+`Watcher` with callbacks and filters (and a reconnection that survives an
+etcd restart), `Lease` with the keep-alive thread, `Lock` with the
+reentrant modes:
+
+```python
+from etcd3_rpy.compat import etcd3_py as etcd3
+from etcd3_rpy.compat.etcd3_py.stateful.lock import EtcdLockAcquireTimeout
+
+etcd = etcd3.Client("127.0.0.1", 2379)
+etcd.put("doot/key", "changed")
+
+txn = etcd.Txn()
+assert txn.If(txn.key("doot/key").value == "changed").Then(txn.put("doot/key", "via-txn")).commit().succeeded
+
+watcher = etcd.Watcher(key="doot/key", max_retries=3)
+event = watcher.watch_once(timeout=0.2)
+assert event is None  # nothing matched within the timeout
+
+watcher.stop()
+etcd.close()
+```
+
+The async form mirrors it, coroutines and async streams; `Watcher`,
+`Lease`, `Lock` and `Txn` stay with the synchronous client, exactly as
+upstream had them:
+
+```python
+import asyncio
+
+from etcd3_rpy.compat import etcd3_py as etcd3
+
+
+async def main() -> None:
+    aio = etcd3.AioClient("127.0.0.1", 2379)
+    async with aio:
+        await aio.put("doot/async", "hello")
+
+        r = await aio.range("doot/async")
+        assert r.kvs[0].value == b"hello"
+
+        stream = aio.watch_create(key="doot/async")
+        async with stream:
+            confirmed = await stream.__anext__()
+            assert confirmed.created is True  # the gateway confirms first
+            await aio.put("doot/async", "again")
+            response = await stream.__anext__()
+            assert response.events[0].kv.value == b"again"
+
+
+asyncio.run(main())
+```
+
+The exceptions derive from both trees: every `Err*` class the old client
+had also inherits this library's native class of the same gRPC code, so
+old `except etcd3.errors.ErrCompacted` and new `except EtcdRequestError`
+catch the same exception. The network failures that used to surface as
+`requests`/`aiohttp` exceptions come as `ConnectionFailedError` and
+`ConnectionTimeoutError`:
+
+```python
+from etcd3_rpy.compat import etcd3_py as etcd3
+from etcd3_rpy.compat.etcd3_py.errors import ConnectionFailedError, ErrCompacted
+from etcd3_rpy.exceptions import EtcdRequestError
+
+assert issubclass(ErrCompacted, EtcdRequestError)
+assert issubclass(ConnectionFailedError, etcd3.errors.Etcd3Exception)
+```
+
+Differences to know about, all deliberate:
+
+- **Credentials at construction.** `username=` and `password=` authenticate
+  right away; a refused identity raises `ErrAuthFailed` in the constructor.
+  `token=` is refused with an explanation — the token stays inside the
+  bridge, which renews it. `auth()` switches the identity by reconnecting.
+- **UTF-8 everywhere.** The old client encoded strings as latin-1 and
+  failed on everything beyond it; this layer encodes UTF-8.
+- **No network at construction.** Without credentials the constructor does
+  not reach etcd (the old one probed `/version` and died on a dead server
+  with an `AttributeError`); the failure arrives at the first call.
+- **Calls after `close()` raise `EtcdRuntimeError`** — the old client kept
+  "working" on a closed transport.
+- **The TLS check cannot be turned off.** `verify=` names a CA file or
+  defaults to the system roots; `verify=False` still verifies. Give the
+  endpoint the `https://` scheme (or pass `cert=` for a client
+  certificate — that implies TLS).
+- **`role_revoke_permission` works.** The old client answered
+  `ErrUnknownError` "illegal base64 data" on it since etcd 3.3.
+- **Answers without a server header carry a refreshed one.** The bridge
+  returns no header for the lease, member, auth and alarm operations; the
+  layer reads the status right before the call and attaches that header.
+- **The `Watcher` survives a stopped etcd.** Reconnection spends
+  `max_retries` attempts (`-1` — unlimited, the default) while etcd is
+  unreachable; the very first creation still fails at once, as upstream.
+- **A client `timeout` bounds the wait, not the operation.** A timed-out
+  call raises `ConnectionTimeoutError` and finishes in the background.
+- **`__version__` mirrors the release.** It reads `0.1.6`, the old client
+  this layer reproduces.
+
+Not provided — the bridge has no such operations:
+
+| etcd3-py | Instead |
+| --- | --- |
+| `lock()` / `unlock()` (the server-side v3lock service) | the `Lock` utility |
+| `hash()` (the old RPC returns a different number than `hash_kv`) | the native `client.maintenance.hash_kv(revision)` |
+| `alarm_activate`, `alarm(..., ACTIVATE)` | `alarm_get` and `alarm_deactivate` |
+| `authenticate()` | not needed: pass `username=`/`password=` to the constructor |
+| raw `call_rpc()`, `watch()`, `watch_cancel()`, `lease_keep_alive(data)` | the shaped methods of the same names without the raw payloads |
+| `metrics()`, `metrics_raw()` | scrape `http://<member>:2379/metrics` yourself |
+| `key_exists`, `prefix_count` | `range(key, count_only=True).count` |
+| `swagger_helper`, `swaggerdefs` | — |
+
 ### Errors
 
 Every error derives from `EtcdError`, so one handler catches anything the
@@ -935,8 +1102,9 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
   snapshot stream, `hash_kv`, alarms and the leadership hand-over, with
   per-member addressing through `endpoint`, on both clients.
 - Compatibility: the `python-etcd3` shim ships in
-  `etcd3_rpy.compat.python_etcd3`; the `etcd3-py` shim is planned. See
-  the migration section above and the changelog.
+  `etcd3_rpy.compat.python_etcd3` and the `etcd3-py` shim in
+  `etcd3_rpy.compat.etcd3_py` — sync and async forms for the second one.
+  See the migration sections above and the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
 ## Development
