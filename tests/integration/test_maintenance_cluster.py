@@ -14,6 +14,7 @@ from etcd3_rpy import (
     EtcdInvalidArgument,
     EtcdRequestError,
     EtcdRuntimeError,
+    HashKVResponse,
 )
 
 pytestmark = pytest.mark.integration
@@ -83,9 +84,21 @@ def test_hashes_agree_through_every_member(cluster_urls: list[str]) -> None:
             key = f"maint/hash/{uuid4().hex}".encode()
             marker = await client.kv.put(key, b"same")
             revision = marker.header.revision
-            answers = [
-                await client.maintenance.hash_kv(revision, endpoint=url) for url in cluster_urls
-            ]
+
+            # A follower answers OUT_OF_RANGE "future revision" until it
+            # applies the leader's revision; a loaded runner can lose that
+            # race, so wait for every member to catch up.
+            async def applied_hash(url: str) -> HashKVResponse:
+                for _ in range(40):
+                    try:
+                        return await client.maintenance.hash_kv(revision, endpoint=url)
+                    except EtcdRequestError as refused:
+                        if refused.code != "OUT_OF_RANGE":
+                            raise
+                        await asyncio.sleep(0.25)
+                raise AssertionError(f"{url} never applied revision {revision}")
+
+            answers = [await applied_hash(url) for url in cluster_urls]
             assert answers[0] == answers[1] == answers[2]
 
     asyncio.run(asyncio.wait_for(scenario(), 60))
