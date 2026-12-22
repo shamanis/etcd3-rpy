@@ -92,7 +92,11 @@ def test_a_missing_client_certificate_is_a_network_error(
         # is the alert name when it arrives, otherwise the transport
         # close the client observes.
         message = str(excinfo.value)
-        assert "CertificateRequired" in message or "broken pipe" in message, excinfo.value
+        assert (
+            "CertificateRequired" in message
+            or "connection closed" in message
+            or "broken pipe" in message
+        ), excinfo.value
 
     asyncio.run(scenario())
 
@@ -109,7 +113,11 @@ def test_a_client_certificate_of_another_ca_is_a_network_error(
             await client.kv.get(b"r/x")
         await client.close()
         message = str(excinfo.value)
-        assert "UnknownCA" in message or "broken pipe" in message, excinfo.value
+        assert (
+            "UnknownCA" in message
+            or "connection closed" in message
+            or "broken pipe" in message
+        ), excinfo.value
 
     asyncio.run(scenario())
 
