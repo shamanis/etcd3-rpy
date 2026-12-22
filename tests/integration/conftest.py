@@ -418,6 +418,19 @@ def workspace_host_target() -> Path:
     return _container_target()
 
 
+def host_path(path: Path) -> Path:
+    """The host path of a file this process created under `target/`: the
+    source a volume mount must name for the host engine. Inside the dev
+    container the local path translates through the engine; on a host
+    (GitHub runners, native Linux) it is returned as is."""
+    host_target = workspace_host_target()
+    local_target = _container_target()
+    try:
+        return host_target / path.relative_to(local_target)
+    except ValueError:  # the file is not under target/
+        return path
+
+
 class Node:
     """One etcd member of a test cluster: a docker-managed container with
     fixed published host ports, addressed as `host.docker.internal`."""

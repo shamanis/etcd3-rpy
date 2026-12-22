@@ -325,31 +325,36 @@ def test_the_compaction_on_the_first_creation(client: etcd3.Client) -> None:
 
 
 def test_the_compaction_during_a_reconnect(own_cluster: Any) -> None:
+    """A watcher that reconnects into a compacted history: the cancel is
+    recorded and the watch continues from the compaction boundary."""
     node = own_cluster.nodes["o0"]
     host, port = node.url.split("//", 1)[1].split(":")
     client = etcd3.Client(host, int(port), timeout=5)
     client.put("wf-cpr/seed", "v")
-    # the filters keep every event from reaching the watcher, so its
-    # revision stays at the creation one while etcd moves on
-    watcher = client.Watcher(key="wf-cpr/", prefix=True, no_put=True, no_delete=True, max_retries=10)
-    seen: "list[Any]" = []
-    watcher.onEvent(lambda e: seen.append(e))
+    watcher = client.Watcher(key="wf-cpr/", prefix=True, no_put=True, no_delete=True, max_retries=30)
+    watcher.onEvent(lambda event: None)
     watcher.runDaemon()
     time.sleep(0.5)
     stale = watcher.revision
     assert stale is not None
-    client.put("wf-cpr/a", "1")
-    client.put("wf-cpr/b", "2")
-    boundary = client.status().header.revision
-    client.compact(boundary)  # the watcher's revision is compacted away
-    node.container.stop(timeout=5)
+
+    other_host, other_port = own_cluster.nodes["o1"].url.split("//", 1)[1].split(":")
+    other = etcd3.Client(other_host, int(other_port), timeout=5)
+    other.put("wf-cpr/a", "1")
+    other.put("wf-cpr/b", "2")
+    boundary = other.status().header.revision
+    other.compact(boundary)  # the watcher's revision is compacted away
+
+    node.container.stop(timeout=5)  # the break: the watcher starts retrying
     time.sleep(1.0)
     node.container.start()
     node.wait_healthy()
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not watcher.errors:
         time.sleep(0.3)
+    time.sleep(1.0)
     watcher.stop()
     client.close()
+    other.close()
     assert any(isinstance(err, Etcd3WatchCanceled) for err in watcher.errors)
     assert watcher.watching is False

@@ -161,10 +161,10 @@ def test_snapshot_checksum_size_and_restore(etcd_url: str) -> None:
     checksum, and `etcdutl snapshot restore` accepts the file."""
     import docker
 
-    from conftest import workspace_host_target
+    from conftest import _container_target, host_path
 
-    work = Path("/workspaces/target/snapshot-test")
-    host_work = workspace_host_target() / "snapshot-test"
+    work = _container_target() / "snapshot-test"
+    host_work = host_path(work)
     work.mkdir(parents=True, exist_ok=True)
     snapshot = work / "snap.db"
     try:

@@ -118,13 +118,10 @@ def test_snapshot_into_a_file(own_etcd_url) -> None:
     etcd.put(f"{a_prefix()}snapshot", "data")
     target = Path(__file__).resolve().parents[2] / "target"
     snapshot = target / "compat-snapshot.db"
-    # The host path of this workspace's target/, for the etcdutl mount.
+    from conftest import host_path
+
     import docker as docker_sdk
 
-    me = docker_sdk.from_env().containers.get(os.environ["HOSTNAME"])
-    host_workspace = next(
-        m["Source"] for m in me.attrs["Mounts"] if m["Destination"] == "/workspaces"
-    )
     try:
         with open(snapshot, "wb") as file_obj:
             etcd.snapshot(file_obj)
@@ -143,7 +140,7 @@ def test_snapshot_into_a_file(own_etcd_url) -> None:
                 "json",
                 "/snap/compat-snapshot.db",
             ],
-            volumes={f"{host_workspace}/target": {"bind": "/snap", "mode": "ro"}},
+            volumes={f"{host_path(target)}": {"bind": "/snap", "mode": "ro"}},
         )
         try:
             runner.start()
