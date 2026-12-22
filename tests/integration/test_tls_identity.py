@@ -224,4 +224,9 @@ def test_the_sync_client_uses_the_certificate_identity(
     with Client.connect([mtls_etcd_url], ca_cert=str(tls_pki.ca)) as anonymous:
         with pytest.raises(EtcdUnavailable) as refused:
             anonymous.kv.get(b"r/x")
-    assert "CertificateRequired" in str(refused.value), refused.value
+    # TLS 1.3 races the server's alert against its connection close: the
+    # sync handshake may surface the transport close instead of the alert
+    # name. The scenario - the handshake is rejected and a network error
+    # is raised - is identical.
+    message = str(refused.value)
+    assert "CertificateRequired" in message or "connection closed" in message or "broken pipe" in message, refused.value
