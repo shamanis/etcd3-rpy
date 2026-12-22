@@ -27,6 +27,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The repository uses the SHA-256 object format; without this the
+  # runner's git (SHA-1 default) refuses to fetch it.
+  GIT_DEFAULT_HASH: sha256
+
 permissions:
   contents: read
 
