@@ -155,7 +155,7 @@ def jwt_keys() -> tuple[Path, str]:
                 return keys_dir, str(Path(host_workspace) / "target" / "auth-keys")
     # On a host (GitHub runners, native Linux) the local path is already
     # the host path the etcd container mounts.
-    return keys_dir, str(Path(__file__).resolve().parents[1] / "target" / "auth-keys")
+    return keys_dir, str(Path(__file__).resolve().parents[2] / "target" / "auth-keys")
 
 
 
