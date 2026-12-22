@@ -1,0 +1,201 @@
+# The GitHub Actions mirror of `make ci`: every check the Makefile runs,
+# split into parallel jobs. `main` is protected against these check names,
+# so a pull request merges only after all of them are green.
+#
+# Layout:
+#   lint         — rustfmt check and clippy, warnings are errors
+#   build        — workspace build, maturin wheel and sdist, stub drift check,
+#                  benchmark compile (artifacts: the wheel, reused by the
+#                  mypy and matrix jobs)
+#   mypy         — strict mypy over the package and the typing fixture
+#   cargo-tests  — cargo test --workspace
+#   unit         — Python 3.12/3.13/3.14: unit, lifecycle and doctest suites
+#   integration  — Python 3.12/3.13/3.14: the integration suites against
+#                  etcd 3.5 in containers, then the typing fixture run
+#   semver       — cargo-semver-checks for the core crate against the
+#                  previous commit that touched it
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: install protoc (needed by etcd-client's build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: rustfmt check
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: install protoc (needed by etcd-client's build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install maturin
+        run: pip install "maturin>=1.16,<2"
+      - name: build the workspace
+        run: cargo build --workspace
+      - name: build wheel and sdist
+        run: maturin build -m bindings/Cargo.toml -o target/wheels && maturin sdist -m bindings/Cargo.toml -o target/wheels
+      - name: check the stubs are up to date
+        run: |
+          cargo run -q -p etcd3-rpy-bindings --bin stub_gen
+          git diff --exit-code -- python/
+      - name: compile the benchmarks
+        run: cargo bench --workspace --no-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: target/wheels/*.whl
+          if-no-files-found: error
+
+  mypy:
+    name: mypy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: target/wheels
+      - name: sync dev dependencies
+        run: uv sync
+      - name: install the wheel
+        run: uv pip install --python .venv target/wheels/*.whl
+      - name: mypy strict
+        run: .venv/bin/mypy
+
+  cargo-tests:
+    name: cargo-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: install protoc (needed by etcd-client's build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+  unit:
+    name: unit (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: target/wheels
+      - name: install pytest and the wheel
+        run: |
+          uv venv --python ${{ matrix.python }} .venv
+          uv pip install --python .venv/bin/python pytest target/wheels/*.whl
+      - name: unit suite
+        run: .venv/bin/pytest -q -m "not integration" tests/unit
+      - name: lifecycle suite
+        run: .venv/bin/pytest -q -m "not integration" tests/lifecycle
+      - name: doctests
+        run: .venv/bin/pytest -q --doctest-modules --pyargs etcd3_rpy
+
+  integration:
+    name: integration (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: target/wheels
+      - name: install pytest, testcontainers and the wheel
+        run: |
+          uv venv --python ${{ matrix.python }} .venv
+          uv pip install --python .venv/bin/python pytest testcontainers target/wheels/*.whl
+      - name: integration suites against etcd 3.5
+        run: .venv/bin/pytest -q -m integration tests/lifecycle tests/integration tests/docs
+      - name: run the typing fixture
+        run: .venv/bin/python tests/typing/usage.py
+
+  semver:
+    name: semver
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: install protoc (needed by etcd-client's build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: pick the baseline
+        run: |
+          BASELINE=$(git rev-list HEAD -- core | sed -n 2p)
+          if [ -z "$BASELINE" ]; then
+            BASELINE=HEAD
+            echo "semver: no previous core commit yet - comparing the tree against itself"
+          else
+            echo "semver: baseline $BASELINE"
+          fi
+          echo "SEMVER_BASE=$BASELINE" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: cargo-semver-checks
+        run: cargo semver-checks --package etcd3-rpy-core --baseline-rev "$SEMVER_BASE"

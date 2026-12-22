@@ -8,8 +8,8 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 - Compatibility shims for painless migration from the old clients,
   `python-etcd3` and `etcd3-py`, one import line away
 
-> Early development — nothing is published yet. See [CHANGELOG.md](CHANGELOG.md)
-> for progress.
+> Release history and the notes for the upcoming release live in
+> [CHANGELOG.md](CHANGELOG.md).
 
 ## Usage
 
@@ -1139,7 +1139,10 @@ Every `make` target runs inside that container:
 
 ### Quality gates
 
-There is no CI yet: the repository is private, and CI, branch protection and
-required checks are planned for when it is opened. Until then `make ci` is
-the single quality gate — run it before opening a pull request, and merge
-only after a green run.
+CI runs on GitHub Actions for every push to `main` and every pull
+request: lint, build and stub check, mypy, the cargo tests, the unit,
+lifecycle and doctest suites on Python 3.12, 3.13 and 3.14, the
+integration suites against etcd 3.5 in containers, `cargo-semver-checks`
+and a benchmark compile (see [.github/workflows](.github/workflows/)).
+`main` is a protected branch: changes merge through pull requests and
+only after every check is green. `make ci` runs the same gates locally.

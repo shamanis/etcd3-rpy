@@ -1,0 +1,145 @@
+# Publishing to PyPI via Trusted Publishing (OIDC; no API token stored).
+#
+# Trigger: a push of a `v*` tag. The workflow refuses to run for the dev
+# placeholder version (0.0.0) or when the tag does not match the version
+# in pyproject.toml.
+#
+# Artifacts per the distribution spec: sdist plus wheels for Linux
+# x86_64, Linux arm64 (manylinux_2_34, glibc) and macOS arm64 — the one
+# abi3 wheel per platform serves every Python from 3.12.
+#
+# PyPI side (once, before the first release): register a pending
+# publisher for the project `etcd3-rpy` — owner `shamanis`, repository
+# `etcd3-rpy`, workflow `publish.yml`, environment `pypi`.
+
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: guard (tag matches the version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag must match pyproject.toml, and the version must not be the dev placeholder
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          echo "pyproject version: $version"
+          if [ "$version" = "0.0.0" ]; then
+            echo "::error::refusing to publish the dev placeholder version 0.0.0 - set the release version in pyproject.toml and Cargo.toml first"
+            exit 1
+          fi
+          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::the tag ($GITHUB_REF_NAME) does not match the package version (v$version)"
+            exit 1
+          fi
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: -m bindings/Cargo.toml --out dist --sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist
+          if-no-files-found: error
+
+  linux-x86_64:
+    name: wheel (linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: wheel (manylinux_2_34, native)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          manylinux: "2_34"
+          tool-chain: 1.100.1
+          before-script: |
+            dnf install -y protobuf-compiler
+          args: -m bindings/Cargo.toml --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: dist
+          if-no-files-found: error
+
+  linux-arm64:
+    name: wheel (linux arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: wheel (manylinux_2_34, native)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64
+          manylinux: "2_34"
+          tool-chain: 1.100.1
+          before-script: |
+            dnf install -y protobuf-compiler
+          args: -m bindings/Cargo.toml --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-arm64
+          path: dist
+          if-no-files-found: error
+
+  macos-arm64:
+    name: wheel (macos arm64)
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: install protoc (needed by etcd-client's build script)
+        run: brew install protobuf
+      - name: wheel (Apple Silicon, native)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          tool-chain: 1.100.1
+          args: -m bindings/Cargo.toml --out dist -i python3.12
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: publish to pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [guard, sdist, linux-x86_64, linux-arm64, macos-arm64]
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: download all distributions
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: list the distributions
+        run: ls -la dist/
+      - name: publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
