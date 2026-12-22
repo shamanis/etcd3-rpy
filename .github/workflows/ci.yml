@@ -71,7 +71,7 @@ jobs:
       - name: build the workspace
         run: cargo build --workspace
       - name: build wheel and sdist
-        run: maturin build -m bindings/Cargo.toml -o target/wheels && maturin sdist -m bindings/Cargo.toml -o target/wheels
+        run: maturin build -o target/wheels && maturin sdist -o target/wheels
       - name: check the stubs are up to date
         run: |
           cargo run -q -p etcd3-rpy-bindings --bin stub_gen

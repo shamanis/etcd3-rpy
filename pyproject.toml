@@ -30,6 +30,7 @@ dev = [
 package = false
 
 [tool.maturin]
+manifest-path = "bindings/Cargo.toml"
 python-source = "python"
 module-name = "etcd3_rpy._native"
 # The wheel resolves the Python symbols from the interpreter process;

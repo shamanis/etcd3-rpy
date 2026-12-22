@@ -15,7 +15,7 @@ LINT_CMD = cargo fmt --all -- --check && cargo clippy --workspace --all-targets 
 
 FORMAT_CMD = cargo fmt --all
 
-BUILD_CMD = cargo build --workspace && maturin build -m bindings/Cargo.toml && maturin sdist -m bindings/Cargo.toml
+BUILD_CMD = cargo build --workspace && maturin build && maturin sdist
 
 STUBS_CMD = cargo run -q -p etcd3-rpy-bindings --bin stub_gen
 
