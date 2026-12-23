@@ -1107,6 +1107,42 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
   See the migration sections above and the changelog.
 - Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
 
+### Performance
+
+Measured on the released wheel: `etcd3-rpy==0.1.0` from PyPI against
+the released `python-etcd3==0.12.0` (the `etcd3` distribution) and
+`etcd3-py==0.1.6`, in one environment (Linux arm64 container, 12
+vCPUs, etcd 3.5.36 reached the same way by every client). Each figure
+is the median of five runs after a warm-up. Absolute numbers describe
+that machine; the comparisons hold row by row.
+
+| Scenario | etcd3-rpy 0.1.0 | python-etcd3 0.12.0 | etcd3-py 0.1.6 (HTTP gateway) |
+| --- | --- | --- | --- |
+| `get`, serial, p50 | 0.64 ms | 0.41 ms | 1.79 ms |
+| `get`, 10 000 calls, max concurrency | 9 822 ops/s (`asyncio.gather`) | 5 001 ops/s (32 threads) | 684 ops/s (32 threads) |
+| the same with a thread busy in pure Python | 8 238 ops/s (84%) | 38 ops/s (<1%) | — |
+| watch, 50 000 events | ≥ 100 000 events/s | ≥ 100 000 events/s | — |
+| `get`, serial, p50 over TLS | 0.72 ms | 0.50 ms | — |
+| `get`, 10 000 calls over TLS | 9 258 ops/s (`asyncio.gather`) | 4 427 ops/s (32 threads) | — |
+
+Single operations are latency-bound and `python-etcd3` has the
+shortest path to the server — a faster serial `get` is exactly the
+kind of number the concurrency rows below it put in context. Where the
+Rust core pays off is throughput under concurrency (~2× against the
+32-thread pool of `python-etcd3`) and a busy interpreter: with another
+thread spinning in pure Python, `python-etcd3` collapses (every call
+needs the GIL for its own Python work), while `etcd3-rpy` keeps 84% of
+its throughput — the core holds the GIL only to deliver results.
+
+The watch row is a paced producer feeding ~100 000 events/s into a
+live stream: both clients keep up with it. A faster feed is not
+claimable by any client of this ecosystem — a watcher that falls
+behind makes etcd coalesce a catch-up response above the 4 MB gRPC
+message limit every client enforces. The TLS rows pay ~6% (`etcd3-rpy`)
+and ~12% (`python-etcd3`) of throughput for the handshake-verified
+connection; per-call latency over a persistent TLS connection keeps
+its single-call shape.
+
 ## Development
 
 All development happens inside a dev container. The only host requirements
