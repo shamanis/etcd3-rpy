@@ -6,10 +6,32 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 - Async-first API with a matching synchronous client
 - Type stubs included, Python 3.12+
 - Compatibility shims for painless migration from the old clients,
-  `python-etcd3` and `etcd3-py`, one import line away
+  [python-etcd3](#migrating-from-python-etcd3) and
+  [etcd3-py](#migrating-from-etcd3-py), one import line away
 
 > Release history and the notes for the upcoming release live in
 > [CHANGELOG.md](CHANGELOG.md).
+
+## Contents
+
+- [Usage](#usage)
+  - [What is in the package](#what-is-in-the-package)
+  - [Reading and writing keys](#reading-and-writing-keys)
+  - [Transacting](#transacting)
+  - [Watching changes](#watching-changes)
+  - [Leasing keys](#leasing-keys)
+  - [Authenticating](#authenticating)
+  - [Connecting over TLS](#connecting-over-tls)
+  - [Cluster and maintenance](#cluster-and-maintenance)
+  - [Migrating from python-etcd3](#migrating-from-python-etcd3)
+  - [Migrating from etcd3-py](#migrating-from-etcd3-py)
+  - [Errors](#errors)
+  - [Three things to know](#three-things-to-know)
+- [Status](#status)
+  - [Performance](#performance)
+- [Development](#development)
+  - [Supported versions](#supported-versions)
+  - [Quality gates](#quality-gates)
 
 ## Usage
 
@@ -1118,12 +1140,15 @@ that machine; the comparisons hold row by row.
 
 | Scenario | etcd3-rpy 0.1.0 | python-etcd3 0.12.0 | etcd3-py 0.1.6 (HTTP gateway) |
 | --- | --- | --- | --- |
-| `get`, serial, p50 | 0.64 ms | 0.41 ms | 1.79 ms |
+| `get`, serial — p50 / p95 | 0.61 / 0.70 ms | 0.41 / 0.48 ms | 1.61 / 1.90 ms |
 | `get`, 10 000 calls, max concurrency | 9 822 ops/s (`asyncio.gather`) | 5 001 ops/s (32 threads) | 684 ops/s (32 threads) |
 | the same with a thread busy in pure Python | 8 238 ops/s (84%) | 38 ops/s (<1%) | — |
 | watch, 50 000 events | ≥ 100 000 events/s | ≥ 100 000 events/s | — |
-| `get`, serial, p50 over TLS | 0.72 ms | 0.50 ms | — |
+| `get`, serial over TLS — p50 / p95 | 0.69 / 0.82 ms | 0.50 / 0.59 ms | — |
 | `get`, 10 000 calls over TLS | 9 258 ops/s (`asyncio.gather`) | 4 427 ops/s (32 threads) | — |
+
+Latency rows show p50 and p95 of 2 000 serial calls (the p99 values and
+the raw runs live in the project's benchmark record).
 
 Single operations are latency-bound and `python-etcd3` has the
 shortest path to the server — a faster serial `get` is exactly the
