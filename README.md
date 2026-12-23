@@ -6,10 +6,32 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 - Async-first API with a matching synchronous client
 - Type stubs included, Python 3.12+
 - Compatibility shims for painless migration from the old clients,
-  `python-etcd3` and `etcd3-py`, one import line away
+  [python-etcd3](#migrating-from-python-etcd3) and
+  [etcd3-py](#migrating-from-etcd3-py), one import line away
 
 > Release history and the notes for the upcoming release live in
 > [CHANGELOG.md](CHANGELOG.md).
+
+## Contents
+
+- [Usage](#usage)
+  - [What is in the package](#what-is-in-the-package)
+  - [Reading and writing keys](#reading-and-writing-keys)
+  - [Transacting](#transacting)
+  - [Watching changes](#watching-changes)
+  - [Leasing keys](#leasing-keys)
+  - [Authenticating](#authenticating)
+  - [Connecting over TLS](#connecting-over-tls)
+  - [Cluster and maintenance](#cluster-and-maintenance)
+  - [Migrating from python-etcd3](#migrating-from-python-etcd3)
+  - [Migrating from etcd3-py](#migrating-from-etcd3-py)
+  - [Errors](#errors)
+  - [Three things to know](#three-things-to-know)
+- [Status](#status)
+  - [Performance](#performance)
+- [Development](#development)
+  - [Supported versions](#supported-versions)
+  - [Quality gates](#quality-gates)
 
 ## Usage
 
