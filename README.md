@@ -1140,14 +1140,14 @@ that machine; the comparisons hold row by row.
 
 | Scenario | etcd3-rpy 0.1.0 | python-etcd3 0.12.0 | etcd3-py 0.1.6 (HTTP gateway) |
 | --- | --- | --- | --- |
-| `get`, serial — p50 / p95 | 0.61 / 0.70 ms | 0.41 / 0.48 ms | 1.61 / 1.90 ms |
+| `get`, serial — p50 / p95 | 0.61 / 0.70 ms | 0.41 / 0.48 ms | 1.23 / 1.45 ms |
 | `put`, serial — p50 / p95 | 0.61 / 0.96 ms | 0.43 / 0.76 ms | 1.25 / 1.70 ms |
-| `get`, 10 000 calls, max concurrency | 9 822 ops/s (`asyncio.gather`) | 5 001 ops/s (32 threads) | 684 ops/s (32 threads) |
-| the same with a thread busy in pure Python | 8 238 ops/s (84%) | 38 ops/s (<1%) | 483 ops/s (71%) |
+| `get`, 10 000 calls, max concurrency | 9 822 ops/s (`asyncio.gather`) | 5 001 ops/s (32 threads) | 936 ops/s (32 threads) |
+| the same with a thread busy in pure Python | 8 238 ops/s (84%) | 38 ops/s (<1%) | 483 ops/s (52%) |
 | watch, 50 000 events | ≥ 100 000 events/s | ≥ 100 000 events/s | 3 273 events/s |
-| watch with a thread busy in pure Python | 111 567 events/s | 6 705 events/s | 1 472 events/s |
-| `get`, serial over TLS — p50 / p95 | 0.69 / 0.82 ms | 0.50 / 0.59 ms | 1.37 / 1.61 ms |
-| `get`, 10 000 calls over TLS | 9 258 ops/s (`asyncio.gather`) | 4 427 ops/s (32 threads) | 835 ops/s (32 threads) |
+| watch with a thread busy in pure Python | ≥ 100 000 events/s | 6 705 events/s | 1 472 events/s |
+| `get`, serial over TLS — p50 / p95 | 0.69 / 0.82 ms | 0.50 / 0.59 ms | 1.33 / 1.63 ms |
+| `get`, 10 000 calls over TLS | 9 258 ops/s (`asyncio.gather`) | 4 427 ops/s (32 threads) | 858 ops/s (32 threads) |
 
 Latency rows show p50 and p95 of 2 000 serial calls (the p99 values and
 the raw runs live in the project's benchmark record).
@@ -1168,21 +1168,25 @@ thread spinning in pure Python, `python-etcd3` collapses to 38 ops/s
 and its watch iterator falls from ~100 000 to 6 705 events/s — every
 delivered event needs the GIL for its Python-side dispatch.
 `etcd3-rpy` keeps 84% of its throughput and its watch rate does not
-move (111 567 events/s under the same spinner): the read task lives in
-Rust, and only the delivery of results touches Python. `etcd3-py`
-trails on both rows even without a spinner — the HTTP-gateway round
-trip and the callback dispatch are pure Python. `etcd3-rpy` is also
-the only client here with an async API.
+move (it still matches the paced feed under the same spinner): the
+read task lives in Rust, and only the delivery of results touches
+Python. `etcd3-py` trails on both rows even without a spinner — the
+HTTP-gateway round trip and the callback dispatch are pure Python.
+`etcd3-rpy` is also the only client here where async is the primary,
+native-gRPC API — etcd3-py's async client still pays the HTTP-gateway
+round trip.
 
 The watch rows are a paced producer feeding ~100 000 events/s into a
-live stream. A watcher that falls behind receives catch-up events in
-batches that can exceed the 4 MB gRPC message limit every client
-enforces, so no client of this ecosystem can honestly claim a faster
-watch feed.
+live stream; the producer emits in bursts, so a catch-up burst at
+stream start can briefly exceed the nominal rate — hence the `≥`.
+A watcher that falls behind receives catch-up events in batches capped
+by the 4 MB gRPC message limit every client enforces — so no client of
+this ecosystem can honestly claim a faster watch feed.
 
-The TLS rows pay ~6% (`etcd3-rpy`) and ~12% (`python-etcd3`) of
-throughput for the handshake-verified connection; per-call latency over
-a persistent TLS connection keeps its single-call shape.
+The TLS rows pay ~6% (`etcd3-rpy`), ~12% (`python-etcd3`) and ~8%
+(`etcd3-py`) of throughput for the handshake-verified connection;
+per-call latency over a persistent TLS connection keeps its
+single-call shape.
 
 ## Development
 
