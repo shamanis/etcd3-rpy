@@ -1141,6 +1141,7 @@ that machine; the comparisons hold row by row.
 | Scenario | etcd3-rpy 0.1.0 | python-etcd3 0.12.0 | etcd3-py 0.1.6 (HTTP gateway) |
 | --- | --- | --- | --- |
 | `get`, serial — p50 / p95 | 0.61 / 0.70 ms | 0.41 / 0.48 ms | 1.61 / 1.90 ms |
+| `put`, serial — p50 / p95 | 0.61 / 0.96 ms | 0.43 / 0.76 ms | — |
 | `get`, 10 000 calls, max concurrency | 9 822 ops/s (`asyncio.gather`) | 5 001 ops/s (32 threads) | 684 ops/s (32 threads) |
 | the same with a thread busy in pure Python | 8 238 ops/s (84%) | 38 ops/s (<1%) | — |
 | watch, 50 000 events | ≥ 100 000 events/s | ≥ 100 000 events/s | — |
@@ -1150,14 +1151,18 @@ that machine; the comparisons hold row by row.
 Latency rows show p50 and p95 of 2 000 serial calls (the p99 values and
 the raw runs live in the project's benchmark record).
 
-Single operations are latency-bound and `python-etcd3` has the
-shortest path to the server — a faster serial `get` is exactly the
-kind of number the concurrency rows below it put in context. Where the
-Rust core pays off is throughput under concurrency (~2× against the
-32-thread pool of `python-etcd3`) and a busy interpreter: with another
-thread spinning in pure Python, `python-etcd3` collapses (every call
-needs the GIL for its own Python work), while `etcd3-rpy` keeps 84% of
-its throughput — the core holds the GIL only to deliver results.
+Single-call latency belongs to `python-etcd3`: its blocking client has
+the shortest path to the server, on reads and on writes alike — and
+that row is context, not the buying argument. A write on a production
+cluster goes through quorum and fsync, milliseconds where a ~0.2 ms
+client difference is noise; the reads that matter run inside concurrent
+services, where `python-etcd3` has no async client at all and can only
+follow a thread pool through. `etcd3-rpy` is the async-first choice:
+roughly twice the throughput of the 32-thread pool under concurrency,
+a busy interpreter costs it 16% instead of 99% (the core holds the GIL
+only to deliver results), and watch-heavy services get the same answer
+— both clients keep pace with a ~100 000 events/s stream, with the
+typed errors, resumable streams and lease machinery on top.
 
 The watch row is a paced producer feeding ~100 000 events/s into a
 live stream: both clients keep up with it. A faster feed is not
