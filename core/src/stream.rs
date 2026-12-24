@@ -889,59 +889,76 @@ impl<S> std::fmt::Debug for Confirmed<S> {
     }
 }
 
+/// The bound on waiting for the watcher confirmation: an etcd that accepted
+/// the stream but never answers it (a wedged server, a silent middlebox)
+/// must not hang the `watch` call forever. Generous against real restarts,
+/// which take seconds.
+pub(crate) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Await the watcher confirmation: the first response with `created` fixes
 /// the revision base and hands the stream over. A refusal — including the
 /// in-band "created and cancelled" answer etcd sends for a denied watcher —
 /// a closed stream or an error before the confirmation is the error of the
 /// `watch` call itself: a cancellation maps through the reason it carries
 /// (access failures become [`Error::AuthFailed`]), a disconnect shapes into
-/// [`Error::Unavailable`], the class of a request to a dead etcd.
+/// [`Error::Unavailable`], the class of a request to a dead etcd. The whole
+/// wait is bounded by [`CONFIRM_TIMEOUT`]: silence past it is an
+/// [`Error::Unavailable`], not an endless await.
 pub(crate) async fn confirm<S: MessageSource>(
     mut stream: S,
     start_revision: Option<i64>,
 ) -> Result<Confirmed<S>, Error> {
-    loop {
-        match stream.message().await {
-            // Cancellation is checked first: a refusal arrives as one
-            // response with both flags set, and `created` would otherwise
-            // win and hand back a stream that never delivers anything.
-            Ok(Some(response)) if response.canceled() => return Err(creation_error(&response)),
-            Ok(Some(response)) if response.created() => {
-                // The base decides the resume point before any event:
-                // watching from a revision, nothing is received through it
-                // yet — not even when the header already reports a higher
-                // store revision (the backlog is still to come); watching
-                // from "now", the header revision is exactly through what
-                // the watcher is current.
-                let header = response.header().map(|h| h.revision()).unwrap_or(0);
-                let base = match start_revision {
-                    Some(revision) => revision - 1,
-                    None => header,
-                };
-                let events = response.events().iter().map(Event::from).collect();
-                return Ok(Confirmed {
-                    stream,
-                    base,
-                    events,
-                });
-            }
-            // Responses before the confirmation carry nothing for us.
-            Ok(Some(_)) => continue,
-            Ok(None) => {
-                return Err(Error::Unavailable(
-                    "the watch stream closed before the watcher was confirmed".to_string(),
-                ));
-            }
-            Err(err) => {
-                let mapped = Error::from(err);
-                return Err(if mapped.is_disconnect() {
-                    Error::Unavailable(mapped.to_string())
-                } else {
-                    mapped
-                });
+    tokio::time::timeout(CONFIRM_TIMEOUT, async {
+        loop {
+            match stream.message().await {
+                // Cancellation is checked first: a refusal arrives as one
+                // response with both flags set, and `created` would otherwise
+                // win and hand back a stream that never delivers anything.
+                Ok(Some(response)) if response.canceled() => return Err(creation_error(&response)),
+                Ok(Some(response)) if response.created() => {
+                    // The base decides the resume point before any event:
+                    // watching from a revision, nothing is received through it
+                    // yet — not even when the header already reports a higher
+                    // store revision (the backlog is still to come); watching
+                    // from "now", the header revision is exactly through what
+                    // the watcher is current.
+                    let header = response.header().map(|h| h.revision()).unwrap_or(0);
+                    let base = match start_revision {
+                        Some(revision) => revision - 1,
+                        None => header,
+                    };
+                    let events = response.events().iter().map(Event::from).collect();
+                    return Ok(Confirmed {
+                        stream,
+                        base,
+                        events,
+                    });
+                }
+                // Responses before the confirmation carry nothing for us.
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    return Err(Error::Unavailable(
+                        "the watch stream closed before the watcher was confirmed".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    let mapped = Error::from(err);
+                    return Err(if mapped.is_disconnect() {
+                        Error::Unavailable(mapped.to_string())
+                    } else {
+                        mapped
+                    });
+                }
             }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::Unavailable(format!(
+            "the watcher was not confirmed within {}s",
+            CONFIRM_TIMEOUT.as_secs()
+        )))
+    })
 }
 
 /// The error of a cancellation response: compaction is its own class, any
@@ -2382,5 +2399,55 @@ mod tests {
                 super::super::Popped::Ended(Some(Error::Unavailable(_)))
             ));
         }
+    }
+
+    /// A peer that accepts the connection and never answers must not hang
+    /// the `watch` call: the confirmation deadline ends it with an
+    /// `Unavailable` inside its window. A long test by design — it waits
+    /// out the real [`super::CONFIRM_TIMEOUT`].
+    #[tokio::test]
+    async fn a_silent_peer_bounds_the_watch_call() {
+        use crate::client::Client;
+        use crate::watch::WatchOptions;
+        use std::time::Instant;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept every connection and hold it open, answering nothing.
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 64];
+                    while socket.read(&mut buf).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let endpoints = [endpoint.as_str()];
+        let client = Client::connect(&endpoints, None, None).await.unwrap();
+        let started = Instant::now();
+        let outcome = client.watch(b"k".to_vec(), WatchOptions::default()).await;
+        let elapsed = started.elapsed();
+        let err = match outcome {
+            Err(err) => err,
+            Ok(_) => panic!("the silent peer was supposed to end the watch call"),
+        };
+
+        assert!(
+            matches!(err, Error::Unavailable(_)),
+            "expected an Unavailable, got {err:?}"
+        );
+        // The deadline must actually be waited out, not skipped, and the
+        // call must come back inside its window (CI runners get slack).
+        assert!(
+            elapsed >= super::CONFIRM_TIMEOUT,
+            "returned early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < super::CONFIRM_TIMEOUT + Duration::from_secs(5),
+            "over the window: {elapsed:?}"
+        );
     }
 }
