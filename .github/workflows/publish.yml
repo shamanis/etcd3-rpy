@@ -67,7 +67,16 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
+          # `build --sdist` also compiles a wheel from the working tree
+          # (an accidental by-product); it must NOT reach the artifacts,
+          # or it collides with the linux-x86_64 job's same-named wheel
+          # in the publish job's merged dist/ - two different builds
+          # under one name corrupt the file (0.2.0: PyPI rejected the
+          # merged copy as a malformed zip, the x86_64 wheel never
+          # landed). Only the tar.gz is the sdist job's product.
           args: --out dist --sdist
+      - name: record the artifact checksums
+        run: cd dist && sha256sum * > SHA256SUMS-sdist
       - uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
@@ -105,6 +114,8 @@ jobs:
           python -m pip install --quiet dist/*.whl
           python -c "import etcd3_rpy; print(etcd3_rpy.__version__)"
           python -m pip uninstall --quiet -y etcd3-rpy
+      - name: record the artifact checksums
+        run: cd dist && sha256sum * > SHA256SUMS-linux-x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64
@@ -142,6 +153,8 @@ jobs:
           python -m pip install --quiet dist/*.whl
           python -c "import etcd3_rpy; print(etcd3_rpy.__version__)"
           python -m pip uninstall --quiet -y etcd3-rpy
+      - name: record the artifact checksums
+        run: cd dist && sha256sum * > SHA256SUMS-linux-arm64
       - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-arm64
@@ -170,6 +183,8 @@ jobs:
           python -m pip install --quiet dist/*.whl
           python -c "import etcd3_rpy; print(etcd3_rpy.__version__)"
           python -m pip uninstall --quiet -y etcd3-rpy
+      - name: record the artifact checksums
+        run: cd dist && sha256sum * > SHA256SUMS-macos-arm64
       - uses: actions/upload-artifact@v7
         with:
           name: dist-macos-arm64
@@ -193,6 +208,11 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
+      - name: verify the merged files against the per-job checksums
+        run: |
+          cat dist/SHA256SUMS-* > /tmp/all.sha256
+          (cd dist && sha256sum -c /tmp/all.sha256)
+          rm dist/SHA256SUMS-*
       - name: the set must be exactly the sdist and the three wheels
         run: |
           ls -la dist/
