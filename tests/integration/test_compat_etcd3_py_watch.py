@@ -380,3 +380,32 @@ def test_the_compaction_during_a_reconnect(own_cluster: Any) -> None:
     watcher.stop()
     fresh.close()
     other.close()
+
+
+def test_stop_detaches_a_wedged_watcher_thread() -> None:
+    """A watcher thread wedged in a watch creation that never returns —
+    the shape of a native call against a server that accepts and stays
+    silent — must not hold `stop()` forever: the join is bounded, the
+    thread is detached with a warning, and `watching` lands on False.
+    Lives in the integration suite (not unit): it builds a native client,
+    which the unit battery must never do."""
+    client = etcd3.Client("127.0.0.1", 1, timeout=5)
+    watcher = client.Watcher(key="wf-wedge", max_retries=1)
+    watcher.onEvent(lambda event: None)
+
+    def wedged_create(**kwargs: object) -> object:
+        time.sleep(10_000)
+
+    original = client.watch_create
+    client.watch_create = wedged_create  # type: ignore[method-assign]
+    watcher.STOP_JOIN_TIMEOUT = 0.5  # keep the test fast
+    watcher.runDaemon()
+    time.sleep(0.3)  # the thread enters the wedged creation
+    started = time.monotonic()
+    watcher.stop()
+    elapsed = time.monotonic() - started
+
+    assert watcher.watching is False
+    assert elapsed < 5, f"stop() took {elapsed:.1f}s, expected the bounded join"
+    client.watch_create = original  # type: ignore[method-assign]
+    client.close()

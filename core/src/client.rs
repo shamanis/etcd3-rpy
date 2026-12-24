@@ -737,7 +737,19 @@ impl Client {
             .with_token_retry(|| {
                 Box::pin(async {
                     let mut watch = self.state.watch_client()?;
-                    let crate_stream = watch.watch(key.clone(), Some(options.to_crate())).await?;
+                    // Creating the gRPC stream is bounded by the same
+                    // confirmation deadline: a dial into a silent peer must
+                    // not hang past it either.
+                    let crate_stream = tokio::time::timeout(
+                        crate::stream::CONFIRM_TIMEOUT,
+                        watch.watch(key.clone(), Some(options.to_crate())),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::Unavailable(
+                            "the watch stream was not created within 30s".to_string(),
+                        )
+                    })??;
                     confirm(CrateSource(crate_stream), start_revision).await
                 })
             })
