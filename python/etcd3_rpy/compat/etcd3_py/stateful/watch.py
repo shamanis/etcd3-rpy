@@ -234,13 +234,29 @@ class Watcher(object):
             self._kill_response_stream()
             self.watching = False
 
+    #: How long `stop()` waits for the watcher thread to come back. The
+    #: core bounds every watch creation, so a thread wedged in a creation
+    #: the server never answers ends within that deadline; the join waits
+    #: a little longer before giving up on the thread.
+    STOP_JOIN_TIMEOUT = 35.0
+
     def stop(self) -> None:
-        """Stop watching; safe to call more than once."""
+        """Stop watching; safe to call more than once. Waits for the
+        watcher thread for a bounded time: the thread may be inside a
+        watch creation that the server never answers, and the core
+        deadline ends that within ``STOP_JOIN_TIMEOUT``. Past the bound
+        the thread is detached with a warning instead of blocking the
+        caller forever (a daemon thread dies with the process)."""
         log.debug("stop watching")
         self.watching = False
         self._kill_response_stream()
         if self._thread and self._thread.is_alive() and self._thread.ident != threading.get_ident():
-            self._thread.join()
+            self._thread.join(timeout=self.STOP_JOIN_TIMEOUT)
+            if self._thread.is_alive():
+                log.warning(
+                    "the watcher thread did not stop within %ss; detaching it",
+                    self.STOP_JOIN_TIMEOUT,
+                )
 
     cancel = stop
 

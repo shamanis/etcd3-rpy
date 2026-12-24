@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Watch creation can no longer hang forever when etcd accepts the
+  stream but never answers: the confirmation wait is bounded (30 s) and
+  ends with `EtcdUnavailable` (`ConnectionFailedError` in the
+  `etcd3-py` shim, where the retry loop treats it as any other
+  connection failure).
+
 ### Added
 
 - Support for etcd 3.6 and 3.7 alongside 3.5. The library speaks the
