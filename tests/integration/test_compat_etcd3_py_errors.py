@@ -146,11 +146,19 @@ def test_the_maintenance_denial_of_a_plain_user(auth_urls: "list[str]") -> None:
     host, port = _host_port(auth_urls[0])
     limited = etcd3.Client(host, port, username="bob", password="bobpw", timeout=10)
     try:
-        from etcd3_rpy.compat.etcd3_py.errors.go_etcd_rpctypes_error import ErrUnknownError
+        from etcd3_rpy.compat.etcd3_py.errors.go_etcd_rpctypes_error import (
+            ErrPermissionDenied,
+            ErrUnknownError,
+        )
 
-        with pytest.raises(ErrUnknownError) as excinfo:
+        # 3.5 reports the refusal as UNKNOWN "auth: permission denied" and
+        # the shim table wraps it in ErrUnknownError; 3.6+ answer with a
+        # plain PERMISSION_DENIED, which raises ErrPermissionDenied — the
+        # class upstream etcd3-py raises for that message. Either way the
+        # client sees an EtcdAuthFailed.
+        with pytest.raises((ErrUnknownError, ErrPermissionDenied)) as excinfo:
             limited.defragment()
-        assert excinfo.value.error == "auth: permission denied"
+        assert "permission denied" in excinfo.value.error
         assert isinstance(excinfo.value, EtcdAuthFailed)
     finally:
         limited.close()

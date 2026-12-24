@@ -5,6 +5,10 @@ from collections.abc import Iterator
 
 import pytest
 
+# The shared image constant from the tests directory: the package marker of
+# `lifecycle/` puts that directory on sys.path under the default import mode.
+from _etcd import ETCD_IMAGE
+
 pytestmark = pytest.mark.integration
 
 
@@ -18,7 +22,7 @@ def etcd_env() -> Iterator[dict[str, str]]:
     from testcontainers.core.waiting_utils import wait_for_logs
 
     container = DockerContainer(
-        image="gcr.io/etcd-development/etcd:v3.5.36",
+        image=ETCD_IMAGE,
     )
     container.with_exposed_ports(2379)
     container.with_command(
