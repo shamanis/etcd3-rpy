@@ -67,11 +67,18 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
+          # `build --sdist` also compiles a wheel from the working tree
+          # (an accidental by-product); it must NOT reach the artifacts,
+          # or it collides with the linux-x86_64 job's same-named wheel
+          # in the publish job's merged dist/ - two different builds
+          # under one name corrupt the file (0.2.0: PyPI rejected the
+          # merged copy as a malformed zip, the x86_64 wheel never
+          # landed). Only the tar.gz is the sdist job's product.
           args: --out dist --sdist
       - uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
-          path: dist
+          path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 3
 
