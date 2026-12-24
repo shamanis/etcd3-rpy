@@ -76,7 +76,10 @@ jobs:
           # landed). Only the tar.gz is the sdist job's product.
           args: --out dist --sdist
       - name: record the artifact checksums
-        run: cd dist && sha256sum * > SHA256SUMS-sdist
+        # Hash exactly what the artifact carries (the tar.gz): the
+        # by-product wheel stays local, and a checksum referencing a file
+        # that never reaches the merged dist/ fails the publish verify.
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS-sdist
       - uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
