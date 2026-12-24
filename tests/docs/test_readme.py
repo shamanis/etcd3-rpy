@@ -50,6 +50,7 @@ def test_readme_block_runs(index: int) -> None:
     from testcontainers.core.container import DockerContainer
     from testcontainers.core.waiting_utils import wait_for_logs
 
+    from _etcd import ETCD_IMAGE
     from _pki import make_pki
 
     pki = make_pki() if needs_tls else None
@@ -62,7 +63,7 @@ def test_readme_block_runs(index: int) -> None:
         "--initial-advertise-peer-urls http://0.0.0.0:2380 "
         "--initial-cluster default=http://0.0.0.0:2380"
     )
-    container = DockerContainer(image="gcr.io/etcd-development/etcd:v3.5.36")
+    container = DockerContainer(image=ETCD_IMAGE)
     container.with_exposed_ports(2379)
     tls_flags = ""
     if needs_tls:

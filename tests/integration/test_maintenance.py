@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from _etcd import ETCD_IMAGE
 from etcd3_rpy import (
     AsyncClient,
     Client,
@@ -194,7 +195,7 @@ def test_snapshot_checksum_size_and_restore(etcd_url: str) -> None:
 
         engine = docker.from_env()
         container = engine.containers.create(
-            "gcr.io/etcd-development/etcd:v3.5.36",
+            ETCD_IMAGE,
             ["etcdutl", "snapshot", "restore", "/snap/snap.db", "--data-dir", "/restore"],
             volumes={str(host_work): {"bind": "/snap", "mode": "ro"}},
         )

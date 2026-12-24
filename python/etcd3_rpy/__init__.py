@@ -2,7 +2,7 @@
 
 >>> import etcd3_rpy
 >>> etcd3_rpy.__version__
-'0.1.0'
+'0.2.0'
 """
 
 from etcd3_rpy._native import (  # type: ignore[attr-defined]  # RustPanic is added from Rust

@@ -28,6 +28,7 @@ Async-first Python client for [etcd](https://etcd.io) with a Rust core.
   - [Errors](#errors)
   - [Three things to know](#three-things-to-know)
 - [Status](#status)
+  - [etcd version differences](#etcd-version-differences)
   - [Performance](#performance)
 - [Development](#development)
   - [Supported versions](#supported-versions)
@@ -1069,7 +1070,7 @@ library can raise. Branch by class, and by `code` for the status errors:
 | --- | --- | --- |
 | `EtcdUnavailable` | `EtcdError` | etcd is not reachable over the network, or the TLS handshake failed — the cause is in the message; a member being removed answers "raft: stopped" while it shuts down, and etcd calls a cluster with a member down "unhealthy cluster" |
 | `EtcdWatchInterrupted` | `EtcdUnavailable` | the watch stream was cut; `resume_revision` says where to continue |
-| `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), a maintenance call without the `root` role or without an identity (`UNKNOWN`), auth is off (`FAILED_PRECONDITION`) |
+| `EtcdAuthFailed` | `EtcdStatusError` | identity or access: rejected credentials (`INVALID_ARGUMENT`), a refused token, permission denied (`PERMISSION_DENIED`), a maintenance call without the `root` role or without an identity (the status code differs by etcd line — see [etcd version differences](#etcd-version-differences)), auth is off (`FAILED_PRECONDITION`) |
 | `EtcdRequestError` | `EtcdStatusError` | etcd refused the request; `code` and `message` carry the gRPC status |
 | `EtcdLeaseExpired` | `EtcdRequestError` | the lease is gone (expired, revoked or unknown): stop and re-acquire whatever it protected |
 | `EtcdServerError` | `EtcdStatusError` | etcd failed on its own side |
@@ -1127,7 +1128,29 @@ Status codes are gRPC code name strings, e.g. `err.code == "RESOURCE_EXHAUSTED"`
   `etcd3_rpy.compat.python_etcd3` and the `etcd3-py` shim in
   `etcd3_rpy.compat.etcd3_py` — sync and async forms for the second one.
   See the migration sections above and the changelog.
-- Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5.
+- Supported versions: Python 3.12, 3.13, 3.14; etcd 3.5, 3.6 and 3.7 —
+  see the differences below before branching on error codes.
+
+### etcd version differences
+
+The library speaks the same gRPC protocol to every supported line, and
+the exception classes stay the same. A few server refusals carry a
+different status code or message text depending on the line the cluster
+runs; this table is everything user code may need to branch on:
+
+| Behavior | etcd 3.5 | etcd 3.6, 3.7 |
+| --- | --- | --- |
+| A learner refuses `defragment` | `EtcdUnavailable` | `EtcdRequestError`, code `FAILED_PRECONDITION` |
+| Maintenance refused to a plain user | `EtcdAuthFailed`, code `UNKNOWN` | `EtcdAuthFailed`, code `PERMISSION_DENIED` |
+| Maintenance call without an identity | `EtcdAuthFailed`, code `UNKNOWN` | `EtcdAuthFailed`, code `INVALID_ARGUMENT` |
+
+The refusal messages differ the same way: 3.5 phrases them as
+`auth: …`, the newer lines as `etcdserver: …`. Matching on the message
+should use the shared tail: `permission denied`, `user name is empty`,
+`rpc not supported for learner` — those tails are identical across the
+lines. In the `etcd3-py` shim the plain-user maintenance refusal surfaces
+as `ErrPermissionDenied` on the newer lines — the class upstream raises
+for that message — instead of `ErrUnknownError`.
 
 ### Performance
 
@@ -1205,7 +1228,7 @@ Every `make` target runs inside that container:
 | `make dev` | interactive shell |
 | `make build` | Rust build, sdist and wheel of the container platform |
 | `make test` | cargo tests plus Python tests on 3.12, 3.13 and 3.14 (unit, lifecycle, doctest) |
-| `make test-integration` | integration and lifecycle tests against etcd 3.5 in a test container (needs Docker) |
+| `make test-integration` | integration and lifecycle tests against etcd in a test container (needs Docker; etcd 3.5.37 by default, `ETCD_IMAGE` picks the line) |
 | `make lint` | rustfmt check and clippy, warnings are errors |
 | `make format` | format all Rust code |
 | `make stubs` | regenerate the committed type stubs for the native module |
@@ -1216,14 +1239,19 @@ Every `make` target runs inside that container:
 ### Supported versions
 
 - Python: 3.12, 3.13, 3.14 (full test matrix).
-- etcd: 3.5 (integration tests pin the latest 3.5 patch release).
+- etcd: 3.5, 3.6, 3.7. The tests pin the latest patch release of each
+  line (`tests/_etcd.py`, override with the `ETCD_IMAGE` variable).
 
 ### Quality gates
 
 CI runs on GitHub Actions for every push to `main` and every pull
 request: lint, build and stub check, mypy, the cargo tests, the unit,
-lifecycle and doctest suites on Python 3.12, 3.13 and 3.14, the
-integration suites against etcd 3.5 in containers, `cargo-semver-checks`
-and a benchmark compile (see [.github/workflows](.github/workflows/)).
+lifecycle and doctest suites on Python 3.12, 3.13 and 3.14, and the
+integration suites in containers — Python 3.12, 3.13 and 3.14 against
+etcd 3.5, plus etcd 3.6 and 3.7 on Python 3.12 (the axes are decoupled:
+server behaviour does not depend on the interpreter) — then
+`cargo-semver-checks` and a benchmark compile (see
+[.github/workflows](.github/workflows/)).
 `main` is a protected branch: changes merge through pull requests and
-only after every check is green. `make ci` runs the same gates locally.
+only after every check is green. `make ci` runs the same gates locally
+against the default etcd image.

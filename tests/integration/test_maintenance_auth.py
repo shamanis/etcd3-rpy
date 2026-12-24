@@ -33,19 +33,21 @@ def test_a_member_reader_may_read_but_not_rebuild(auth_urls: list[str]) -> None:
             assert await client.maintenance.alarms() == []
             members = await client.cluster.member_list()
             assert len(members) == 1
-            # The rebuilds are identity failures with the UNKNOWN code —
-            # the snapshot is refused at its creation, before any chunk.
+            # The rebuilds are identity failures — the snapshot is refused
+            # at its creation, before any chunk. The server reports them
+            # as UNKNOWN on 3.5 and as PERMISSION_DENIED on 3.6+; the
+            # class is EtcdAuthFailed either way.
             with pytest.raises(EtcdAuthFailed) as snap:
                 await client.maintenance.snapshot()
-            assert snap.value.code == "UNKNOWN"
+            assert snap.value.code in {"UNKNOWN", "PERMISSION_DENIED"}
             for refused in (
                 client.maintenance.defragment(),
                 client.maintenance.hash_kv(1),
             ):
                 with pytest.raises(EtcdAuthFailed) as auth:
                     await asyncio.wait_for(refused, 20)
-                assert auth.value.code == "UNKNOWN", auth.value
-                assert "auth: permission denied" in str(auth.value)
+                assert auth.value.code in {"UNKNOWN", "PERMISSION_DENIED"}, auth.value
+                assert "permission denied" in str(auth.value)
                 assert not isinstance(auth.value, EtcdRequestError)
             # The membership and the leadership are PERMISSION_DENIED.
             with pytest.raises(EtcdAuthFailed) as member:
@@ -101,10 +103,13 @@ def test_without_an_identity_the_maintenance_refusal_carries_the_hint(
     async def scenario() -> None:
         client = await AsyncClient.connect(auth_urls)
         try:
+            # UNKNOWN "auth: user name is empty" on 3.5, INVALID_ARGUMENT
+            # "etcdserver: user name is empty" on 3.6+ — an identity
+            # failure with the user/certificate hint either way.
             with pytest.raises(EtcdAuthFailed) as rebuild:
                 await client.maintenance.defragment()
-            assert rebuild.value.code == "UNKNOWN"
-            assert "auth: user name is empty" in str(rebuild.value)
+            assert rebuild.value.code in {"UNKNOWN", "INVALID_ARGUMENT"}
+            assert "user name is empty" in str(rebuild.value)
             notes = "\n".join(getattr(rebuild.value, "__notes__", []))
             assert "user" in notes and "certificate" in notes
             # The data-style calls refuse with the INVALID_ARGUMENT code.

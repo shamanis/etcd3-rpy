@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from conftest import CLUSTER_HOST, HOST_ADDRESS
+from _etcd import ETCD_IMAGE
 
 from etcd3_rpy import (
     AsyncClient,
@@ -467,7 +468,7 @@ def run_own_etcd(port: int):
     import docker
 
     return docker.from_env().containers.run(
-        "gcr.io/etcd-development/etcd:v3.5.36",
+        ETCD_IMAGE,
         command=(
             "etcd --listen-client-urls http://0.0.0.0:2379 "
             "--advertise-client-urls http://127.0.0.1:2379 "
