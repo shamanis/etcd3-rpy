@@ -4,19 +4,33 @@ build-backend = "maturin"
 
 [project]
 name = "etcd3-rpy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Async-first Python client for etcd with a Rust core."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Petr Bondarenko" }]
 requires-python = ">=3.12"
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Database",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+source = "https://github.com/shamanis/etcd3-rpy"
+documentation = "https://github.com/shamanis/etcd3-rpy"
+changelog = "https://github.com/shamanis/etcd3-rpy/blob/main/CHANGELOG.md"
+bug_tracker = "https://github.com/shamanis/etcd3-rpy/issues"
 
 [dependency-groups]
 dev = [

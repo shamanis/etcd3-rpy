@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from conftest import CLUSTER_HOST, HOST_ADDRESS
+from _etcd import ETCD_IMAGE
 
 from etcd3_rpy import (
     AsyncClient,
@@ -88,7 +89,7 @@ def test_client_survives_etcd_restart() -> None:
     # A fixed host port: docker reassigns random mappings on restart, and
     # the whole point is that the client endpoint stays valid.
     etcd = api.containers.run(
-        "gcr.io/etcd-development/etcd:v3.5.36",
+        ETCD_IMAGE,
         command=(
             "etcd --listen-client-urls http://0.0.0.0:2379 "
             "--advertise-client-urls http://127.0.0.1:2379 "

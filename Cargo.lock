@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "etcd3-rpy-bindings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "etcd3-rpy-core",
  "pyo3",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "etcd3-rpy-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "etcd-client",

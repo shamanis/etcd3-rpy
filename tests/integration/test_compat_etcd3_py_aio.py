@@ -76,7 +76,7 @@ def test_the_version_and_the_health(url: str) -> None:
             return version, health
 
     version, health = asyncio.run(go())
-    assert version.etcdserver.startswith("3.5")
+    assert version.etcdserver.startswith("3.")
     assert health == "true"
 
 

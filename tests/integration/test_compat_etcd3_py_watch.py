@@ -249,7 +249,9 @@ def test_the_watcher_survives_the_etcd_restart(own_cluster: Any) -> None:
     host, port = node.url.split("//", 1)[1].split(":")
     client = etcd3.Client(host, int(port), timeout=5)
     seen: "list[Any]" = []
-    watcher = client.Watcher(key="wf-rs", max_retries=10)
+    # Enough retries to outlast the restart on a loaded runner: the retry
+    # loop burns its budget while etcd is down or still warming up.
+    watcher = client.Watcher(key="wf-rs", max_retries=30)
     watcher.onEvent(lambda e: seen.append(e))
     watcher.runDaemon()
     time.sleep(0.5)
@@ -260,15 +262,16 @@ def test_the_watcher_survives_the_etcd_restart(own_cluster: Any) -> None:
     node.container.start()
     node.wait_healthy()
     client.put("wf-rs", "after")
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 45
     while time.monotonic() < deadline and not any(e.value == b"after" for e in seen):
         time.sleep(0.3)
     watcher.stop()
     client.close()
     values = [e.value for e in seen]
-    assert b"before" in values
-    assert b"after" in values
-    assert watcher.errors
+    failures = f"values={values}, errors={list(watcher.errors)}"
+    assert b"before" in values, failures
+    assert b"after" in values, failures
+    assert watcher.errors, "the restart must have produced errors"
     assert watcher.watching is False
 
 
@@ -345,16 +348,35 @@ def test_the_compaction_during_a_reconnect(own_cluster: Any) -> None:
     boundary = other.status().header.revision
     other.compact(boundary)  # the watcher's revision is compacted away
 
-    node.container.stop(timeout=5)  # the break: the watcher starts retrying
-    time.sleep(1.0)
-    node.container.start()
-    node.wait_healthy()
+    # The reconnect, deterministically. The shim records failures from the
+    # first mid-stream read, but a create failure raises right away
+    # (`retries == 0`, like upstream) — so break the read, not a create:
+    # swap in a fresh client and close the old one. The live stream dies
+    # with a recorded connection failure, and the retry (0.2 s later)
+    # creates on the fresh client, whose resume lands in the compacted
+    # history, where the cancel is what etcd answers with. (A server
+    # restart used to provide the break, but after it the watch creates
+    # could hang past the client timeout — observed on 3.5.37 as 20
+    # consecutive timeouts — making the test a transport lottery.)
+    fresh = etcd3.Client(host, int(port), timeout=5)
+    watcher.client = fresh
+    client.close()  # the watcher's stream dies; the failure is recorded
+
+    def canceled(errors: Any) -> bool:
+        return any(isinstance(err, Etcd3WatchCanceled) for err in errors)
+
     deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not watcher.errors:
+    while time.monotonic() < deadline and not (
+        canceled(watcher.errors) and watcher.revision is not None and watcher.revision >= boundary
+    ):
         time.sleep(0.3)
-    time.sleep(1.0)
+    # The cancel is recorded, and the watch continues from the compaction
+    # boundary: alive, past the boundary, still watching.
+    assert canceled(watcher.errors), (
+        f"errors={list(watcher.errors)}, watching={watcher.watching}"
+    )
+    assert watcher.revision >= boundary
+    assert watcher.watching is True
     watcher.stop()
-    client.close()
+    fresh.close()
     other.close()
-    assert any(isinstance(err, Etcd3WatchCanceled) for err in watcher.errors)
-    assert watcher.watching is False

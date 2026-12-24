@@ -114,7 +114,7 @@ def test_the_status(client: etcd3.Client) -> None:
 
 def test_the_version_and_the_health(client: etcd3.Client) -> None:
     version = client.version()
-    assert version.etcdserver.startswith("3.5")
+    assert version.etcdserver.startswith("3.")
     assert version.etcdcluster.startswith("3.")
     assert client.health() == "true"
 

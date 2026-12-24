@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from etcd3_rpy import AsyncClient, Client, EtcdUnavailable
+from etcd3_rpy import AsyncClient, Client, EtcdRequestError, EtcdUnavailable
 from conftest import retry_unhealthy
 
 pytestmark = pytest.mark.integration
@@ -101,7 +101,9 @@ def test_a_learner_refuses_defragmentation_but_serves_snapshots(
             # The learner is addressed through a client that knows its
             # address: `endpoint` must be one of the connect addresses.
             async with await AsyncClient.connect([node.url]) as to_learner:
-                with pytest.raises(EtcdUnavailable) as refused:
+                # UNAVAILABLE on 3.5, FAILED_PRECONDITION on 3.6+; the
+                # message is the same on every supported line.
+                with pytest.raises((EtcdUnavailable, EtcdRequestError)) as refused:
                     await asyncio.wait_for(to_learner.maintenance.defragment(), 20)
                 assert "rpc not supported for learner" in str(refused.value)
                 # The snapshot works on a learner.
@@ -126,7 +128,7 @@ def test_a_learner_refuses_defragmentation_sync(own_cluster) -> None:  # type: i
         )
         node = own_cluster.add("learner2", peer_url)
         with Client.connect([node.url]) as to_learner:
-            with pytest.raises(EtcdUnavailable) as refused:
+            with pytest.raises((EtcdUnavailable, EtcdRequestError)) as refused:
                 to_learner.maintenance.defragment()
             assert "rpc not supported for learner" in str(refused.value)
         asyncio.run(retry_unhealthy(lambda: client.cluster.member_remove(learner.id)))

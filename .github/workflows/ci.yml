@@ -10,8 +10,10 @@
 #   mypy         — strict mypy over the package and the typing fixture
 #   cargo-tests  — cargo test --workspace
 #   unit         — Python 3.12/3.13/3.14: unit, lifecycle and doctest suites
-#   integration  — Python 3.12/3.13/3.14: the integration suites against
-#                  etcd 3.5 in containers, then the typing fixture run
+#   integration  — the integration suites: Python 3.12/3.13/3.14 against
+#                  etcd 3.5, plus etcd 3.6 and 3.7 on Python 3.12 (the axes
+#                  are decoupled on purpose: server behaviour does not
+#                  depend on the interpreter), then the typing fixture run
 #   semver       — cargo-semver-checks for the core crate against the
 #                  previous commit that touched it
 
@@ -150,7 +152,7 @@ jobs:
         run: .venv/bin/pytest -q --doctest-modules --pyargs etcd3_rpy
 
   integration:
-    name: integration (${{ matrix.python }})
+    name: integration (${{ matrix.python }}, etcd ${{ matrix.etcd }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: build
@@ -158,6 +160,15 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.12", "3.13", "3.14"]
+        etcd: ["v3.5.37"]
+        include:
+          # The etcd-version matrix runs on one interpreter: the pinned
+          # lines must be exercised on every push, the Python matrix only
+          # matters on the primary line.
+          - python: "3.12"
+            etcd: "v3.6.18"
+          - python: "3.12"
+            etcd: "v3.7.5"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -172,7 +183,11 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python }} .venv
           uv pip install --python .venv/bin/python pytest testcontainers target/wheels/*.whl
-      - name: integration suites against etcd 3.5
+      - name: integration suites against etcd ${{ matrix.etcd }}
+        env:
+          # The suites pick the image up from tests/_etcd.py, which reads
+          # this variable; the matrix entries must exist on gcr.io.
+          ETCD_IMAGE: gcr.io/etcd-development/etcd:${{ matrix.etcd }}
         run: .venv/bin/pytest -q -m integration tests/lifecycle tests/integration tests/docs
       - name: run the typing fixture
         run: .venv/bin/python tests/typing/usage.py

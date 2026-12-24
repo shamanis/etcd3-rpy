@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 
 from conftest import CLUSTER_HOST
+from _etcd import ETCD_IMAGE
 
 from etcd3_rpy import EtcdError
 from etcd3_rpy.compat import python_etcd3 as compat
@@ -131,7 +132,7 @@ def test_snapshot_into_a_file(own_etcd_url) -> None:
 
         # etcdutl accepts the file as the database backup it is.
         runner = docker_sdk.from_env().containers.create(
-            "gcr.io/etcd-development/etcd:v3.5.36",
+            ETCD_IMAGE,
             [
                 "etcdutl",
                 "snapshot",

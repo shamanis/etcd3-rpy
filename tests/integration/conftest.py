@@ -41,13 +41,11 @@ from _etcd_auth import (  # noqa: E402
     provision_access_store,
 )
 
-# The tests directory is not a package; `_pki` lives one level above.
+# The tests directory is not a package; `_etcd` and `_pki` live one level above.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _etcd import ETCD_IMAGE  # noqa: E402
 from _pki import Pki, make_pki  # noqa: E402
 
-# Pinned etcd: supported version per the project spec (3.5 line, latest patch).
-# The official image lives on gcr.io; the ghcr.io mirror does not serve 3.5.x.
-ETCD_IMAGE = "gcr.io/etcd-development/etcd:v3.5.36"
 ETCD_CLIENT_PORT = 2379
 # A second, plaintext listener the mTLS fixture provisions through: etcd's
 # own JSON gateway dials the TLS listener without a client certificate and

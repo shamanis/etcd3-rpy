@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- Support for etcd 3.6 and 3.7 alongside 3.5. The library speaks the
+  same gRPC protocol to every supported line; the few refusal codes and
+  messages that differ between the lines are documented in the README
+  ("etcd version differences"). The full integration suite now runs
+  against every supported line in CI: Python 3.12–3.14 against etcd 3.5,
+  etcd 3.6 and 3.7 on Python 3.12. Locally, the test image is pinned in
+  `tests/_etcd.py` (latest patch per line) and can be overridden with
+  the `ETCD_IMAGE` variable.
 
 ## [0.1.0] - 2026-12-22
 
