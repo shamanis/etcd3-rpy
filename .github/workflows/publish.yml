@@ -162,6 +162,12 @@ jobs:
           python -m pip install --quiet dist/*.whl
           python -c "import etcd3_rpy; print(etcd3_rpy.__version__)"
           python -m pip uninstall --quiet -y etcd3-rpy
+      - name: set up qemu for the amd64 action image
+        # The action's docker image is linux/amd64-only: on the arm64
+        # runner it must go through qemu (bare run ends in "exec format
+        # error", the 0.2.0 tag run proved it).
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/setup-qemu-action@v3
       - name: publish with trusted publishing
         if: startsWith(github.ref, 'refs/tags/v')
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -174,9 +180,6 @@ jobs:
     needs: guard
     runs-on: macos-15
     timeout-minutes: 40
-    environment: pypi
-    permissions:
-      id-token: write
     steps:
       - uses: actions/checkout@v7
       - name: install protoc (needed by etcd-client's build script)
@@ -194,8 +197,36 @@ jobs:
           python -m pip install --quiet dist/*.whl
           python -c "import etcd3_rpy; print(etcd3_rpy.__version__)"
           python -m pip uninstall --quiet -y etcd3-rpy
-      - name: publish with trusted publishing
+      - name: hand the wheel over to the linux publisher
+        # gh-action-pypi-publish is a docker action and refuses to run on
+        # macOS ("only able to run under GNU/Linux environments"), so the
+        # macos wheel travels to a linux publisher through an artifact.
+        # It is 8.6 MB - far below the >32 MiB size where the artifact
+        # round-trip corrupted the x86_64 wheel - and the release
+        # verification job on PyPI closes the loop on the outcome.
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos-arm64
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-macos-arm64:
+    name: publish (macos wheel)
+    needs: [guard, macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-macos-arm64
+          path: dist
+      - name: publish with trusted publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true
@@ -203,7 +234,7 @@ jobs:
 
   verify:
     name: verify the release on PyPI
-    needs: [sdist, linux-x86_64, linux-arm64, macos-arm64]
+    needs: [sdist, linux-x86_64, linux-arm64, macos-arm64, publish-macos-arm64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
