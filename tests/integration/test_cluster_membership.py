@@ -127,10 +127,22 @@ def test_a_learner_is_registered_promoted_and_refused_twice(own_cluster) -> None
                     if not_yet.code != "FAILED_PRECONDITION" or time.monotonic() > deadline:
                         raise
                     await asyncio.sleep(0.5)
-            listed = next(
-                m for m in await client.cluster.member_list() if m.id == learner.id
+            # The promotion lands in member_list not instantly: the
+            # apply spreads over raft logs, so the first read can still
+            # report the learner. Poll until it flips.
+            deadline = time.monotonic() + 30
+            listed = None
+            while time.monotonic() < deadline:
+                members = {
+                    m.id: m for m in await client.cluster.member_list()
+                }
+                listed = members.get(learner.id)
+                if listed is not None and listed.is_learner is False:
+                    break
+                await asyncio.sleep(0.5)
+            assert listed is not None and listed.is_learner is False, (
+                f"the learner was never seen promoted: {listed!r}"
             )
-            assert listed.is_learner is False
             # A voting member cannot be promoted, and the learner spot is
             # free again.
             with pytest.raises(EtcdRequestError) as voting:
@@ -185,8 +197,27 @@ def test_a_member_down_refuses_the_membership_changes(own_cluster) -> None:  # t
                     await survivor.cluster.member_remove(started_id)
                 assert "unhealthy cluster" in str(removed.value)
                 # The stopped member itself is not part of the active
-                # quorum: removing it passes.
-                remaining = await survivor.cluster.member_remove(stopped_id)
+                # quorum: removing it passes - but only after etcd has
+                # stepped the down member out; until then the change is
+                # refused with "unhealthy cluster". The step-down takes
+                # about an election timeout: poll with a deadline instead
+                # of racing it (the 0.2.0 CI flaked exactly here).
+                deadline = time.monotonic() + 30
+                remaining = None
+                remove_error: EtcdUnavailable | None = None
+                while time.monotonic() < deadline:
+                    try:
+                        remaining = await survivor.cluster.member_remove(stopped_id)
+                        remove_error = None
+                        break
+                    except EtcdUnavailable as unhealthy:
+                        if "unhealthy cluster" not in str(unhealthy):
+                            raise
+                        remove_error = unhealthy
+                        await asyncio.sleep(0.5)
+                assert remaining is not None, (
+                    f"the down member was never removed: {remove_error!r}"
+                )
             assert all(m.id != stopped_id for m in remaining)
             own_cluster.remove("o1")
 
