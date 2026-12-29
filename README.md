@@ -1,5 +1,7 @@
 # etcd3-rpy
 
+[![PyPI](https://img.shields.io/pypi/v/etcd3-rpy)](https://pypi.org/project/etcd3-rpy/) [![Python](https://img.shields.io/pypi/pyversions/etcd3-rpy)](https://pypi.org/project/etcd3-rpy/) [![etcd](https://img.shields.io/badge/etcd-3.5%20%7C%203.6%20%7C%203.7-blueviolet)](#etcd-version-differences) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/shamanis/etcd3-rpy/blob/main/LICENSE)
+
 Async-first Python client for [etcd](https://etcd.io) with a Rust core.
 
 - Native gRPC transport on top of [`etcd-client`](https://crates.io/crates/etcd-client)
